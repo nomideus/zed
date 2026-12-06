@@ -1062,7 +1062,7 @@ pub struct LiquidGlass {
     pub corner_radii: Corners<ScaledPixels>,
     /// Smoothed field corner radii used for continuous edge normals.
     pub field_radii: Corners<ScaledPixels>,
-    /// Underlying page surface sRGB RGBA color.
+    /// Underlying page surface sRGB RGB color, with whole-lens opacity in alpha.
     pub surface_color: [f32; 4],
     /// Glass tint sRGB RGB color plus tint strength in alpha.
     pub tint_color: [f32; 4],

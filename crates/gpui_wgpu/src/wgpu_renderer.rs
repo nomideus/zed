@@ -3133,6 +3133,31 @@ mod tests {
             "expected refracted/lit pixels across glass pill, got {rim_diffs}"
         );
 
+        // Opacity fades the whole lens (including refraction and shadow), not its lighting alone.
+        glass_scene.liquid_glass[0].surface_color[3] = 0.0;
+        let mut transparent_pixels = vec![0u8; 256 * 256 * 4];
+        renderer
+            .render_to_pixels(&glass_scene, size_px, &mut transparent_pixels)
+            .expect("transparent glass render should succeed");
+        assert_eq!(
+            transparent_pixels, plain_pixels,
+            "zero opacity must preserve the backdrop"
+        );
+
+        glass_scene.liquid_glass[0].surface_color[3] = 0.5;
+        let mut half_pixels = vec![0u8; 256 * 256 * 4];
+        renderer
+            .render_to_pixels(&glass_scene, size_px, &mut half_pixels)
+            .expect("translucent glass render should succeed");
+        // RGBA8 blending quantizes source RGB and alpha before rounding the destination.
+        for ((half, plain), full) in half_pixels.iter().zip(&plain_pixels).zip(&glass_pixels) {
+            let expected = (u16::from(*plain) + u16::from(*full)) / 2;
+            assert!(
+                (i32::from(*half) - i32::from(expected)).abs() <= 2,
+                "half={half}, plain={plain}, full={full}, expected={expected}"
+            );
+        }
+
         // 2. Frosted Radial card over high-frequency black/white stripes must markedly reduce variance.
         let mut stripe_scene = Scene::default();
         for col in 0..64 {

@@ -1,4 +1,24 @@
 // Liquid Glass shader for gpui_wgpu, ported from bilalgursen/liquid-glass (MIT).
+// Copyright (c) 2026 Bilal Abdullah Gürşen
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
 // Renders refracting glass lenses with chromatic dispersion, mipmapped frost blur,
 // Fresnel rim highlights, surrounding mirror reflections, drop shadows, and cohesion.
 
@@ -381,7 +401,7 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
 
     let mask = 1.0 - smoothstep(-aa, aa, dist);
     if (mask <= 0.0) {
-        return outside_col;
+        return outside_col * glass.surface_color.a;
     }
 
     // Surface normal from bevel height field and outward perimeter normal.
@@ -638,5 +658,5 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         }
     }
 
-    return mix(outside_col, vec4<f32>(clamp(glass_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0), mask);
+    return mix(outside_col, vec4<f32>(clamp(glass_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0), mask) * glass.surface_color.a;
 }
