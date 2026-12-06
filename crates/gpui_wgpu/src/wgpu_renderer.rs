@@ -3365,9 +3365,8 @@ mod tests {
         renderer
             .render_to_pixels(&showcase, show_size, &mut show_pixels)
             .expect("showcase render should succeed");
-        let out_path = std::path::Path::new(
-            "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/45a828af-27c8-4454-97ca-41d6983cdbb4/scratch/liquid_glass_verify.png",
-        );
-        write_uncompressed_png(out_path, 512, 256, &show_pixels);
+        if let Some(out_path) = std::env::var_os("GPUI_LIQUID_GLASS_DUMP_PNG") {
+            write_uncompressed_png(std::path::Path::new(&out_path), 512, 256, &show_pixels);
+        }
     }
 }
