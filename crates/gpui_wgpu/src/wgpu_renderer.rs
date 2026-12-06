@@ -3206,6 +3206,51 @@ mod tests {
             "expected frosted glass blur to suppress high-frequency contrast: plain={plain_c}, frosted={frosted_c}"
         );
 
+        // 2b. Frosted BEND_EDGE panel over high-frequency stripes must blur without washing out to solid white.
+        let mut frosted_edge_scene = Scene::default();
+        for col in 0..64 {
+            let color = if col % 2 == 0 { 0x1d4ed8 } else { 0xe11d48 };
+            frosted_edge_scene.insert_primitive(solid_quad(
+                col as f32 * 4.0,
+                0.0,
+                4.0,
+                256.0,
+                color,
+                mask,
+            ));
+        }
+        frosted_edge_scene.insert_primitive(LiquidGlass {
+            bend_mode: LiquidGlass::BEND_EDGE,
+            bounds: card_bounds,
+            body_bounds: card_body,
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(24.0)),
+            field_radii: Corners::all(ScaledPixels(24.0)),
+            surface_color: [0.95, 0.96, 0.98, 1.0],
+            tint_color: [1.0, 1.0, 1.0, 0.06],
+            border_color: [1.0, 1.0, 1.0, 0.45],
+            metrics: [card_unit, 1.0 / card_unit, 1.0 / card_unit, 24.0],
+            refraction_b: [0.35, 2.2, 0.16, 14.0 / card_unit],
+            ..Default::default()
+        });
+        frosted_edge_scene.finish();
+        let mut frosted_edge_pixels = vec![0u8; 256 * 256 * 4];
+        renderer
+            .render_to_pixels(&frosted_edge_scene, size_px, &mut frosted_edge_pixels)
+            .expect("frosted BEND_EDGE render should succeed");
+        let center_px = px_at(&frosted_edge_pixels, 128, 128);
+        let center_luma =
+            (u32::from(center_px[0]) + u32::from(center_px[1]) + u32::from(center_px[2])) / 3;
+        assert!(
+            center_luma < 220,
+            "expected frosted BEND_EDGE interior to remain translucent rather than opaque white: center_px={center_px:?}"
+        );
+        let edge_frosted_c = horizontal_contrast(&frosted_edge_pixels);
+        assert!(
+            edge_frosted_c * 3 < plain_c,
+            "expected frosted BEND_EDGE blur to suppress high-frequency contrast: plain={plain_c}, edge_frosted={edge_frosted_c}"
+        );
+
         // 3. Render a 512x256 visual verification showcase PNG covering edge, radial frost, bezel, and cohesion.
         let show_size = Size {
             width: DevicePixels(512),

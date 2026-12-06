@@ -145,12 +145,24 @@ fn glass_field(p: vec2<f32>, half_size: vec2<f32>, field_corners: vec4<f32>, gla
     return f;
 }
 
+fn safe_pow(base: f32, exp_v: f32) -> f32 {
+    return select(0.0, pow(max(base, 1e-6), exp_v), base > 0.0);
+}
+
+fn safe_pow3(base: vec3<f32>, exp_v: f32) -> vec3<f32> {
+    return select(
+        vec3<f32>(0.0),
+        pow(max(base, vec3<f32>(1e-6)), vec3<f32>(exp_v)),
+        base > vec3<f32>(0.0),
+    );
+}
+
 fn dim_f(k: f32) -> f32 {
-    return pow(clamp(k, 0.0, 1.0), 1.0 / 2.2);
+    return safe_pow(clamp(k, 0.0, 1.0), 1.0 / 2.2);
 }
 
 fn dim_v3(k: vec3<f32>) -> vec3<f32> {
-    return pow(clamp(k, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    return safe_pow3(clamp(k, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 / 2.2);
 }
 
 fn bevel_height(
@@ -161,7 +173,7 @@ fn bevel_height(
     glass: LiquidGlass,
 ) -> f32 {
     let d = glass_shape(p, half_size, corners, glass);
-    let t = pow(clamp(-d / max(bevel, 1e-3), 0.0, 1.0), 1.0 / 1.4);
+    let t = safe_pow(clamp(-d / max(bevel, 1e-3), 0.0, 1.0), 1.0 / 1.4);
     return sqrt(max(1.0 - (1.0 - t) * (1.0 - t), 0.0));
 }
 
@@ -231,7 +243,7 @@ fn radial_ratio(d: f32, half_size: vec2<f32>, edge_band: f32) -> f32 {
 
 fn radial_bend(q: vec2<f32>, d: f32, half_size: vec2<f32>, edge_band: f32, bend_curve: f32, css_px: f32, radial: vec2<f32>) -> vec2<f32> {
     let ratio = radial_ratio(d, half_size, edge_band);
-    let k = pow(ratio, bend_curve) * smoothstep(1.5 * css_px, -0.5 * css_px, d);
+    let k = safe_pow(ratio, bend_curve) * smoothstep(1.5 * css_px, -0.5 * css_px, d);
     return -q / max(length(q), 1e-4) * k * radial;
 }
 
@@ -434,7 +446,7 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         let sharp_lod = max(blur_shift, 0.0);
         let rad = glass.dir_radial.zw;
         if (frost_blur > 0.0) {
-            let sigma = frost_blur * mix(1.0, frost_edge, pow(ratio, 1.3));
+            let sigma = frost_blur * mix(1.0, frost_edge, safe_pow(ratio, 1.3));
             let frost = sample_frosted_radial(
                 local, dist, sigma, half_size, corners, edge_band, bend_curve, css_px, rad,
                 body_center_px, unit, surface, glass,
@@ -464,11 +476,11 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
             bend_edge = 1.0 - smoothstep(0.0, band, -fd);
         }
         let magnified = local / (magnify * h + 1.0);
-        let bend = -bend_dir * refract * pow(bend_edge, bend_curve);
+        let bend = -bend_dir * refract * safe_pow(bend_edge, bend_curve);
         let split = disp * 0.35;
-        let lod = max(mix(blur_center, blur_edge, pow(bend_edge, 1.3)) + blur_shift, 0.0);
+        let lod = max(mix(blur_center, blur_edge, safe_pow(bend_edge, 1.3)) + blur_shift, 0.0);
         if (frost_blur > 0.0) {
-            let sigma = frost_blur * mix(1.0, frost_edge, pow(bend_edge, 1.3));
+            let sigma = frost_blur * mix(1.0, frost_edge, safe_pow(bend_edge, 1.3));
             let frost = sample_frosted(magnified + bend, sigma, body_center_px, unit, surface);
             if (frost_mix < 1.0) {
                 glass_rgb = mix(
@@ -516,7 +528,7 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     glass_rgb *= dim_f(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * u_inner * 1.5);
 
     // Rim light + Fresnel leaning toward cursor direction.
-    let fresnel = pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0);
+    let fresnel = safe_pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0);
     let rim_w = max(glass.metrics.y * 1.1, 1.0) * u_rim_width;
     let rim_line = 1.0 - smoothstep(0.0, rim_w * 1.6, abs(dist + rim_w * 1.8));
     let fall = exp(-(ly / 30.0) * (ly / 30.0));
@@ -621,7 +633,7 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
             glass_rgb = mix(
                 glass_rgb,
                 vec3<f32>(1.0),
-                bezel_shine * pow(min(1.0, to_light), 1.5) * (1.0 - pow(along, 1.5)),
+                bezel_shine * safe_pow(min(1.0, to_light), 1.5) * (1.0 - safe_pow(along, 1.5)),
             );
         }
     }
