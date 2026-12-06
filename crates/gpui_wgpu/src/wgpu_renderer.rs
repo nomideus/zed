@@ -42,6 +42,33 @@ const SUBPIXEL_SHADERS: &str = concat!(
     include_str!("shaders_subpixel.wgsl"),
 );
 
+const LIQUID_GLASS_SHADERS: &str = include_str!("liquid_glass.wgsl");
+
+const GLASS_BLIT_SHADER: &str = r#"
+@group(0) @binding(0) var t_src: texture_2d<f32>;
+@group(0) @binding(1) var s_src: sampler;
+
+struct BlitVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlitVarying {
+    let x = f32((vertex_id << 1u) & 2u);
+    let y = f32(vertex_id & 2u);
+    var out: BlitVarying;
+    out.position = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+
+@fragment
+fn fs_blit(input: BlitVarying) -> @location(0) vec4<f32> {
+    return textureSampleLevel(t_src, s_src, input.uv, 0.0);
+}
+"#;
+
 fn least_common_multiple(left: u64, right: u64) -> u64 {
     let mut first = left;
     let mut second = right;
@@ -132,6 +159,8 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+    liquid_glass: Option<wgpu::RenderPipeline>,
+    glass_blit: wgpu::RenderPipeline,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -152,6 +181,7 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+    liquid_glass: InstanceBinding,
 }
 
 struct WgpuBindGroupLayouts {
@@ -176,6 +206,21 @@ enum InstanceData {
     },
 }
 
+/// Persistent offscreen scene and mipmapped backdrop textures allocated lazily
+/// when a frame contains one or more `LiquidGlass` primitives.
+struct GlassResources {
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    scene_texture: wgpu::Texture,
+    scene_view: wgpu::TextureView,
+    scene_blit_bind_group: wgpu::BindGroup,
+    backdrop_texture: wgpu::Texture,
+    backdrop_mip_views: Vec<wgpu::TextureView>,
+    backdrop_bind_group: wgpu::BindGroup,
+    mip_source_bind_groups: Vec<wgpu::BindGroup>,
+}
+
 /// GPU resources that must be dropped together during device recovery.
 struct WgpuResources {
     device: Arc<wgpu::Device>,
@@ -188,6 +233,7 @@ struct WgpuResources {
     atlas_sampler: wgpu::Sampler,
     #[allow(dead_code)]
     surface_sampler: wgpu::Sampler,
+    glass_sampler: wgpu::Sampler,
     #[allow(dead_code)]
     surface_uniform_buffer: wgpu::Buffer,
     globals_buffer: wgpu::Buffer,
@@ -198,6 +244,7 @@ struct WgpuResources {
     path_intermediate_view: Option<wgpu::TextureView>,
     path_msaa_texture: Option<wgpu::Texture>,
     path_msaa_view: Option<wgpu::TextureView>,
+    glass_resources: Option<GlassResources>,
 }
 
 /// Offscreen render target plus the buffer its pixels are copied into.
@@ -217,6 +264,7 @@ impl WgpuResources {
         self.path_intermediate_view = None;
         self.path_msaa_texture = None;
         self.path_msaa_view = None;
+        self.glass_resources = None;
     }
 }
 
@@ -505,6 +553,17 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
+        let glass_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("glass_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
         let surface_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("surface_uniform_buffer"),
             size: std::mem::size_of::<SurfaceParams>() as u64,
@@ -631,6 +690,7 @@ impl WgpuRenderer {
             bind_group_layouts,
             atlas_sampler,
             surface_sampler,
+            glass_sampler,
             surface_uniform_buffer,
             globals_buffer,
             globals_bind_group,
@@ -642,6 +702,7 @@ impl WgpuRenderer {
             path_intermediate_view: None,
             path_msaa_texture: None,
             path_msaa_view: None,
+            glass_resources: None,
         };
 
         Ok(Self {
@@ -1108,6 +1169,80 @@ impl WgpuRenderer {
             &shader_module,
         );
 
+        let liquid_glass = if !uses_webgl_instance_data {
+            let glass_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui_liquid_glass_shader"),
+                source: wgpu::ShaderSource::Wgsl(LIQUID_GLASS_SHADERS.into()),
+            });
+            Some(create_pipeline(
+                "liquid_glass",
+                "vs_liquid_glass",
+                "fs_liquid_glass",
+                &layouts.globals,
+                &layouts.instances,
+                Some(&layouts.texture),
+                wgpu::PrimitiveTopology::TriangleStrip,
+                &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                1,
+                &glass_module,
+            ))
+        } else {
+            None
+        };
+
+        let glass_blit = {
+            let blit_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui_glass_blit_shader"),
+                source: wgpu::ShaderSource::Wgsl(GLASS_BLIT_SHADER.into()),
+            });
+            let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("glass_blit_layout"),
+                bind_group_layouts: &[Some(&layouts.texture)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("glass_blit"),
+                layout: Some(&blit_layout),
+                vertex: wgpu::VertexState {
+                    module: &blit_module,
+                    entry_point: Some("vs_fullscreen"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &blit_module,
+                    entry_point: Some("fs_blit"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
         WgpuPipelines {
             quads,
             shadows,
@@ -1118,6 +1253,8 @@ impl WgpuRenderer {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            liquid_glass,
+            glass_blit,
         }
     }
 
@@ -1212,6 +1349,10 @@ impl WgpuRenderer {
             if let Some(ref texture) = resources.path_msaa_texture {
                 texture.destroy();
             }
+            if let Some(ref glass) = resources.glass_resources {
+                glass.scene_texture.destroy();
+                glass.backdrop_texture.destroy();
+            }
 
             if let Some(surface) = &resources.surface {
                 surface.configure(&resources.device, &surface_config);
@@ -1250,6 +1391,138 @@ impl WgpuRenderer {
         .unwrap_or((None, None));
         resources.path_msaa_texture = path_msaa_texture;
         resources.path_msaa_view = path_msaa_view;
+    }
+
+    fn ensure_glass_resources(&mut self) {
+        let width = self.surface_config.width.max(1);
+        let height = self.surface_config.height.max(1);
+        let format = self.surface_config.format;
+        let resources = self.resources_mut();
+        if resources
+            .glass_resources
+            .as_ref()
+            .is_some_and(|g| g.width == width && g.height == height)
+        {
+            return;
+        }
+
+        let mip_count = ((width.max(height) as f32).log2().floor() as u32 + 1).clamp(1, 7);
+        let scene_texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glass_scene_texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let scene_view = scene_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let scene_blit_bind_group =
+            resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("glass_scene_blit_bind_group"),
+                    layout: &resources.bind_group_layouts.texture,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&scene_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&resources.glass_sampler),
+                        },
+                    ],
+                });
+
+        let backdrop_texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glass_backdrop_texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let backdrop_full_view =
+            backdrop_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let backdrop_bind_group = resources
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("glass_backdrop_bind_group"),
+                layout: &resources.bind_group_layouts.texture,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&backdrop_full_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&resources.glass_sampler),
+                    },
+                ],
+            });
+
+        let backdrop_mip_views: Vec<wgpu::TextureView> = (0..mip_count)
+            .map(|mip| {
+                backdrop_texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("glass_backdrop_mip_view"),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        let mip_source_bind_groups: Vec<wgpu::BindGroup> = backdrop_mip_views
+            .iter()
+            .take(mip_count.saturating_sub(1) as usize)
+            .map(|view| {
+                resources
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("glass_mip_src_bind_group"),
+                        layout: &resources.bind_group_layouts.texture,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&resources.glass_sampler),
+                            },
+                        ],
+                    })
+            })
+            .collect();
+
+        resources.glass_resources = Some(GlassResources {
+            width,
+            height,
+            mip_count,
+            scene_texture,
+            scene_view,
+            scene_blit_bind_group,
+            backdrop_texture,
+            backdrop_mip_views,
+            backdrop_bind_group,
+            mip_source_bind_groups,
+        });
     }
 
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
@@ -1610,7 +1883,7 @@ impl WgpuRenderer {
             .write_instances(scene, &mut instance_offset)
             .with_context(|| {
                 format!(
-                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
+                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites, {} liquid glass",
                     scene.paths.len(),
                     scene.shadows.len(),
                     scene.quads.len(),
@@ -1618,8 +1891,25 @@ impl WgpuRenderer {
                     scene.monochrome_sprites.len(),
                     scene.subpixel_sprites.len(),
                     scene.polychrome_sprites.len(),
+                    scene.liquid_glass.len(),
                 )
             })?;
+
+        let use_glass_target =
+            !scene.liquid_glass.is_empty() && self.resources().pipelines.liquid_glass.is_some();
+        if use_glass_target {
+            self.ensure_glass_resources();
+        }
+        let active_view: wgpu::TextureView = if use_glass_target {
+            self.resources()
+                .glass_resources
+                .as_ref()
+                .expect("glass resources ensured")
+                .scene_view
+                .clone()
+        } else {
+            frame_view.clone()
+        };
 
         let mut encoder =
             self.resources()
@@ -1632,7 +1922,7 @@ impl WgpuRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
+                    view: &active_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -1674,7 +1964,7 @@ impl WgpuRenderer {
                         pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("main_pass_continued"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: frame_view,
+                                view: &active_view,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
                                     load: wgpu::LoadOp::Load,
@@ -1731,14 +2021,135 @@ impl WgpuRenderer {
                     PrimitiveBatch::Surfaces(range) => {
                         self.draw_surfaces(&scene.surfaces[range], &mut pass)
                     }
+                    PrimitiveBatch::LiquidGlass(range) => {
+                        if !use_glass_target || range.is_empty() {
+                            continue;
+                        }
+                        drop(pass);
+                        self.prepare_glass_backdrop(&mut encoder);
+
+                        pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("main_pass_after_glass_backdrop"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &active_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: None,
+                            ..Default::default()
+                        });
+
+                        self.draw_liquid_glass(
+                            &instance_bindings.liquid_glass,
+                            instance_range(range),
+                            &mut pass,
+                        );
+                    }
                 }
             }
+        }
+
+        if use_glass_target {
+            let resources = self.resources();
+            let glass = resources
+                .glass_resources
+                .as_ref()
+                .expect("glass resources ensured");
+            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("glass_final_blit_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: frame_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            blit_pass.set_pipeline(&resources.pipelines.glass_blit);
+            blit_pass.set_bind_group(0, &glass.scene_blit_bind_group, &[]);
+            blit_pass.draw(0..3, 0..1);
         }
 
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
         Ok(())
+    }
+
+    fn prepare_glass_backdrop(&self, encoder: &mut wgpu::CommandEncoder) {
+        let resources = self.resources();
+        let Some(glass) = resources.glass_resources.as_ref() else {
+            return;
+        };
+
+        encoder.copy_texture_to_texture(
+            glass.scene_texture.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                texture: &glass.backdrop_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: glass.width,
+                height: glass.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        for mip in 1..glass.mip_count as usize {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("glass_backdrop_downsample"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &glass.backdrop_mip_views[mip],
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&resources.pipelines.glass_blit);
+            pass.set_bind_group(0, &glass.mip_source_bind_groups[mip - 1], &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    fn draw_liquid_glass(
+        &self,
+        instances: &InstanceBinding,
+        range: Range<u32>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let resources = self.resources();
+        let Some(pipeline) = resources.pipelines.liquid_glass.as_ref() else {
+            return;
+        };
+        let Some(glass) = resources.glass_resources.as_ref() else {
+            return;
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+        pass.set_bind_group(1, &instances.bind_group, &[]);
+        pass.set_bind_group(2, &glass.backdrop_bind_group, &[]);
+        pass.draw(
+            0..4,
+            instances.first_instance + range.start..instances.first_instance + range.end,
+        );
     }
 
     // Ported from gpui-ce #39 / #121: sample an RGBA wgpu texture in the scene.
@@ -1829,6 +2240,11 @@ impl WgpuRenderer {
                 "polychrome_sprites_bind_group",
                 instance_offset,
                 &scene.polychrome_sprites,
+            )?,
+            liquid_glass: self.write_instance_binding(
+                "liquid_glass_bind_group",
+                instance_offset,
+                &scene.liquid_glass,
             )?,
         })
     }
@@ -2456,7 +2872,10 @@ impl RenderingParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{MonochromeSprite, PolychromeSprite, Quad, Shadow, SubpixelSprite, Underline};
+    use gpui::{
+        BorderStyle, ContentMask, Corners, Edges, LiquidGlass, MonochromeSprite, PolychromeSprite,
+        Quad, Shadow, SubpixelSprite, Underline, point, rgb, size, transparent_black,
+    };
 
     #[test]
     fn webgl_shader_is_valid_wgsl_without_storage_buffers() {
@@ -2477,6 +2896,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn liquid_glass_shader_is_valid_wgsl() {
+        validate_wgsl(LIQUID_GLASS_SHADERS, naga::valid::Capabilities::empty());
+    }
+
+    #[test]
+    fn glass_blit_shader_is_valid_wgsl() {
+        validate_wgsl(GLASS_BLIT_SHADER, naga::valid::Capabilities::empty());
+    }
+
     fn validate_wgsl(source: &str, capabilities: naga::valid::Capabilities) {
         let module = naga::front::wgsl::parse_str(source).expect("shader should parse");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
@@ -2494,6 +2923,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
+        assert_eq!(std::mem::size_of::<LiquidGlass>(), 124 * 4);
     }
 
     // gpui-ce samples an RGBA wgpu texture, not YCbCr video planes.
@@ -2506,5 +2936,393 @@ mod tests {
         assert!(!STORAGE_BUFFER_SHADERS.contains("var t_y: texture_2d<f32>"));
         assert!(!STORAGE_BUFFER_SHADERS.contains("var t_cb_cr: texture_2d<f32>"));
         assert!(WEBGL_SHADERS.contains("@group(1) @binding(1) var t_surface: texture_2d<f32>"));
+    }
+
+    fn full_mask(w: f32, h: f32) -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            ),
+        }
+    }
+
+    fn solid_quad(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        hex: u32,
+        mask: ContentMask<ScaledPixels>,
+    ) -> Quad {
+        Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds: Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            ),
+            content_mask: mask,
+            background: Background::from(rgb(hex)),
+            border_color: transparent_black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        }
+    }
+
+    fn write_uncompressed_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let mut crc_buf = Vec::with_capacity(4 + payload.len());
+            crc_buf.extend_from_slice(tag);
+            crc_buf.extend_from_slice(payload);
+            out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+        }
+
+        let row_bytes = width as usize * 4;
+        let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
+        for y in 0..height as usize {
+            raw.push(0); // filter = None
+            raw.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
+        }
+
+        let mut adler_s1 = 1u32;
+        let mut adler_s2 = 0u32;
+        for &b in &raw {
+            adler_s1 = (adler_s1 + u32::from(b)) % 65521;
+            adler_s2 = (adler_s2 + adler_s1) % 65521;
+        }
+        let adler = (adler_s2 << 16) | adler_s1;
+
+        let mut zlib = vec![0x78, 0x01]; // zlib header, stored DEFLATE
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let chunk_len = (raw.len() - pos).min(65535);
+            let is_last = pos + chunk_len == raw.len();
+            zlib.push(u8::from(is_last));
+            zlib.extend_from_slice(&(chunk_len as u16).to_le_bytes());
+            zlib.extend_from_slice(&(!(chunk_len as u16)).to_le_bytes());
+            zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
+            pos += chunk_len;
+        }
+        zlib.extend_from_slice(&adler.to_be_bytes());
+
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        std::fs::write(path, png).expect("write verification PNG");
+    }
+
+    #[test]
+    fn liquid_glass_renders_refraction_and_frost_offscreen() {
+        let context =
+            WgpuContext::new_offscreen().expect("offscreen WgpuContext should initialize");
+        let size_px = Size {
+            width: DevicePixels(256),
+            height: DevicePixels(256),
+        };
+        let mut renderer = WgpuRenderer::new_offscreen(&context, size_px)
+            .expect("offscreen WgpuRenderer should initialize");
+
+        // 1. Clear Edge lens over alternating vibrant red/blue stripes.
+        let mask = full_mask(256.0, 256.0);
+        let mut plain_scene = Scene::default();
+        for col in 0..16 {
+            let color = if col % 2 == 0 { 0xe63946 } else { 0x1d3557 };
+            plain_scene.insert_primitive(solid_quad(
+                col as f32 * 16.0,
+                0.0,
+                16.0,
+                256.0,
+                color,
+                mask,
+            ));
+        }
+        plain_scene.finish();
+        let mut plain_pixels = vec![0u8; 256 * 256 * 4];
+        renderer
+            .render_to_pixels(&plain_scene, size_px, &mut plain_pixels)
+            .expect("plain backdrop render should succeed");
+
+        let mut glass_scene = Scene::default();
+        for col in 0..16 {
+            let color = if col % 2 == 0 { 0xe63946 } else { 0x1d3557 };
+            glass_scene.insert_primitive(solid_quad(
+                col as f32 * 16.0,
+                0.0,
+                16.0,
+                256.0,
+                color,
+                mask,
+            ));
+        }
+        let unit = 48.0 / 120.0;
+        let body = Bounds::new(
+            point(ScaledPixels(56.0), ScaledPixels(104.0)),
+            size(ScaledPixels(144.0), ScaledPixels(48.0)),
+        );
+        let bounds = Bounds::new(
+            point(ScaledPixels(32.0), ScaledPixels(84.0)),
+            size(ScaledPixels(192.0), ScaledPixels(112.0)),
+        );
+        glass_scene.insert_primitive(LiquidGlass {
+            bounds,
+            body_bounds: body,
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(24.0)),
+            field_radii: Corners::all(ScaledPixels(24.0)),
+            surface_color: [0.95, 0.96, 0.98, 1.0],
+            tint_color: [1.0, 1.0, 1.0, 0.0],
+            border_color: [1.0, 1.0, 1.0, 0.35],
+            metrics: [unit, 1.0 / unit, 1.0 / unit, 62.0],
+            ..Default::default()
+        });
+        glass_scene.finish();
+        let mut glass_pixels = vec![0u8; 256 * 256 * 4];
+        renderer
+            .render_to_pixels(&glass_scene, size_px, &mut glass_pixels)
+            .expect("liquid glass render should succeed");
+
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let idx = (y * 256 + x) * 4;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+
+        // Distant top-left corner must remain untouched.
+        assert_eq!(px_at(&glass_pixels, 8, 8), px_at(&plain_pixels, 8, 8));
+
+        // Drop shadow below the glass pill must darken the backdrop.
+        let plain_shadow = px_at(&plain_pixels, 128, 162);
+        let glass_shadow = px_at(&glass_pixels, 128, 162);
+        let luma = |p: [u8; 4]| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
+        assert!(
+            luma(glass_shadow) < luma(plain_shadow),
+            "expected shadow darkening below pill: plain={plain_shadow:?}, glass={glass_shadow:?}"
+        );
+
+        // Rim refraction must bend and light the stripe pixels inside the bevel.
+        let mut rim_diffs = 0usize;
+        for x in 58..198 {
+            if px_at(&glass_pixels, x, 110) != px_at(&plain_pixels, x, 110) {
+                rim_diffs += 1;
+            }
+        }
+        assert!(
+            rim_diffs > 80,
+            "expected refracted/lit pixels across glass pill, got {rim_diffs}"
+        );
+
+        // 2. Frosted Radial card over high-frequency black/white stripes must markedly reduce variance.
+        let mut stripe_scene = Scene::default();
+        for col in 0..64 {
+            let color = if col % 2 == 0 { 0xffffff } else { 0x111111 };
+            stripe_scene.insert_primitive(solid_quad(
+                col as f32 * 4.0,
+                0.0,
+                4.0,
+                256.0,
+                color,
+                mask,
+            ));
+        }
+        stripe_scene.finish();
+        let mut plain_stripes = vec![0u8; 256 * 256 * 4];
+        renderer
+            .render_to_pixels(&stripe_scene, size_px, &mut plain_stripes)
+            .expect("plain stripes render should succeed");
+
+        let mut frosted_scene = Scene::default();
+        for col in 0..64 {
+            let color = if col % 2 == 0 { 0xffffff } else { 0x111111 };
+            frosted_scene.insert_primitive(solid_quad(
+                col as f32 * 4.0,
+                0.0,
+                4.0,
+                256.0,
+                color,
+                mask,
+            ));
+        }
+        let card_body = Bounds::new(
+            point(ScaledPixels(40.0), ScaledPixels(40.0)),
+            size(ScaledPixels(176.0), ScaledPixels(176.0)),
+        );
+        let card_bounds = Bounds::new(
+            point(ScaledPixels(16.0), ScaledPixels(16.0)),
+            size(ScaledPixels(224.0), ScaledPixels(232.0)),
+        );
+        let card_unit = 176.0 / 120.0;
+        frosted_scene.insert_primitive(LiquidGlass {
+            bend_mode: LiquidGlass::BEND_RADIAL,
+            bounds: card_bounds,
+            body_bounds: card_body,
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(24.0)),
+            field_radii: Corners::all(ScaledPixels(24.0)),
+            surface_color: [0.95, 0.96, 0.98, 1.0],
+            tint_color: [1.0, 1.0, 1.0, 0.2],
+            border_color: [1.0, 1.0, 1.0, 0.45],
+            metrics: [card_unit, 1.0 / card_unit, 1.0 / card_unit, 20.0],
+            refraction_b: [0.35, 2.2, 0.0, 12.0 / card_unit],
+            dir_radial: [0.70710677, -0.70710677, 16.0 / card_unit, 16.0 / card_unit],
+            ..Default::default()
+        });
+        frosted_scene.finish();
+        let mut frosted_pixels = vec![0u8; 256 * 256 * 4];
+        renderer
+            .render_to_pixels(&frosted_scene, size_px, &mut frosted_pixels)
+            .expect("frosted card render should succeed");
+
+        let horizontal_contrast = |buf: &[u8]| -> u32 {
+            (80..176)
+                .map(|x| px_at(buf, x, 128)[0].abs_diff(px_at(buf, x + 1, 128)[0]) as u32)
+                .sum()
+        };
+        let plain_c = horizontal_contrast(&plain_stripes);
+        let frosted_c = horizontal_contrast(&frosted_pixels);
+        assert!(
+            frosted_c * 3 < plain_c,
+            "expected frosted glass blur to suppress high-frequency contrast: plain={plain_c}, frosted={frosted_c}"
+        );
+
+        // 3. Render a 512x256 visual verification showcase PNG covering edge, radial frost, bezel, and cohesion.
+        let show_size = Size {
+            width: DevicePixels(512),
+            height: DevicePixels(256),
+        };
+        let show_mask = full_mask(512.0, 256.0);
+        let mut showcase = Scene::default();
+        let palette = [
+            0x1b263b, 0x415a77, 0xe63946, 0xf4a261, 0x2a9d8f, 0x457b9d, 0xf1faee, 0xa8dadc,
+        ];
+        for (i, &hex) in palette.iter().enumerate() {
+            showcase.insert_primitive(solid_quad(
+                i as f32 * 64.0,
+                0.0,
+                64.0,
+                256.0,
+                hex,
+                show_mask,
+            ));
+        }
+        // Horizontal color band for rich vertical + horizontal refraction cues.
+        showcase.insert_primitive(solid_quad(0.0, 112.0, 512.0, 32.0, 0x264653, show_mask));
+        showcase.insert_primitive(solid_quad(0.0, 124.0, 512.0, 8.0, 0xe9c46a, show_mask));
+
+        // Top-left: Clear Edge pill button
+        let u_btn = 52.0 / 120.0;
+        showcase.insert_primitive(LiquidGlass {
+            bounds: Bounds::new(
+                point(ScaledPixels(20.0), ScaledPixels(20.0)),
+                size(ScaledPixels(216.0), ScaledPixels(100.0)),
+            ),
+            body_bounds: Bounds::new(
+                point(ScaledPixels(40.0), ScaledPixels(36.0)),
+                size(ScaledPixels(176.0), ScaledPixels(52.0)),
+            ),
+            content_mask: show_mask,
+            corner_radii: Corners::all(ScaledPixels(26.0)),
+            field_radii: Corners::all(ScaledPixels(26.0)),
+            metrics: [u_btn, 1.0 / u_btn, 1.0 / u_btn, 62.0],
+            glow: [0.0, 0.0, 90.0, 0.35],
+            ..Default::default()
+        });
+
+        // Top-right: Frosted Radial card
+        let u_card = 96.0 / 120.0;
+        showcase.insert_primitive(LiquidGlass {
+            bend_mode: LiquidGlass::BEND_RADIAL,
+            bounds: Bounds::new(
+                point(ScaledPixels(258.0), ScaledPixels(10.0)),
+                size(ScaledPixels(244.0), ScaledPixels(126.0)),
+            ),
+            body_bounds: Bounds::new(
+                point(ScaledPixels(276.0), ScaledPixels(20.0)),
+                size(ScaledPixels(208.0), ScaledPixels(96.0)),
+            ),
+            content_mask: show_mask,
+            corner_radii: Corners::all(ScaledPixels(22.0)),
+            field_radii: Corners::all(ScaledPixels(22.0)),
+            tint_color: [1.0, 1.0, 1.0, 0.25],
+            metrics: [u_card, 1.0 / u_card, 1.0 / u_card, 22.0],
+            refraction_b: [0.35, 2.2, 0.0, 10.0 / u_card],
+            dir_radial: [0.70710677, -0.70710677, 16.0 / u_card, 16.0 / u_card],
+            ..Default::default()
+        });
+
+        // Bottom-left: Bezel dome lens
+        showcase.insert_primitive(LiquidGlass {
+            bend_mode: LiquidGlass::BEND_BEZEL,
+            bounds: Bounds::new(
+                point(ScaledPixels(24.0), ScaledPixels(138.0)),
+                size(ScaledPixels(208.0), ScaledPixels(108.0)),
+            ),
+            body_bounds: Bounds::new(
+                point(ScaledPixels(44.0), ScaledPixels(152.0)),
+                size(ScaledPixels(168.0), ScaledPixels(60.0)),
+            ),
+            content_mask: show_mask,
+            corner_radii: Corners::all(ScaledPixels(30.0)),
+            field_radii: Corners::all(ScaledPixels(30.0)),
+            metrics: [0.5, 2.0, 2.0, 62.0],
+            bezel_params: [30.0, 24.0, 1.15, 0.75],
+            refraction_a: [30.0, 37.0, 0.0, 0.6],
+            ..Default::default()
+        });
+
+        // Bottom-right: Cohesion-melted pill pair
+        let mut near_box = [[0.0; 4]; 4];
+        let mut near_shape = [[0.0; 4]; 4];
+        near_box[0] = [108.0 / u_btn, 0.0, 48.0 / u_btn, 26.0 / u_btn];
+        near_shape[0] = [26.0 / u_btn, 26.0 / u_btn, 28.0 / u_btn, 62.0];
+        showcase.insert_primitive(LiquidGlass {
+            bounds: Bounds::new(
+                point(ScaledPixels(262.0), ScaledPixels(142.0)),
+                size(ScaledPixels(236.0), ScaledPixels(104.0)),
+            ),
+            body_bounds: Bounds::new(
+                point(ScaledPixels(280.0), ScaledPixels(156.0)),
+                size(ScaledPixels(96.0), ScaledPixels(52.0)),
+            ),
+            content_mask: show_mask,
+            corner_radii: Corners::all(ScaledPixels(26.0)),
+            field_radii: Corners::all(ScaledPixels(26.0)),
+            near_count: 1,
+            near_box,
+            near_shape,
+            metrics: [u_btn, 1.0 / u_btn, 1.0 / u_btn, 62.0],
+            ..Default::default()
+        });
+
+        showcase.finish();
+        let mut show_pixels = vec![0u8; 512 * 256 * 4];
+        renderer
+            .render_to_pixels(&showcase, show_size, &mut show_pixels)
+            .expect("showcase render should succeed");
+        let out_path = std::path::Path::new(
+            "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/45a828af-27c8-4454-97ca-41d6983cdbb4/scratch/liquid_glass_verify.png",
+        );
+        write_uncompressed_png(out_path, 512, 256, &show_pixels);
     }
 }

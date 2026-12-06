@@ -50,6 +50,7 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    pub liquid_glass: Vec<LiquidGlass>,
 }
 
 #[expect(missing_docs)]
@@ -66,6 +67,7 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.liquid_glass.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -133,6 +135,10 @@ impl Scene {
                 surface.order = order;
                 self.surfaces.push(surface.clone());
             }
+            Primitive::LiquidGlass(glass) => {
+                glass.order = order;
+                self.liquid_glass.push(*glass);
+            }
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
@@ -160,6 +166,7 @@ impl Scene {
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.liquid_glass.sort_by_key(|glass| glass.order);
     }
 
     #[cfg_attr(
@@ -187,6 +194,8 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            liquid_glass_start: 0,
+            liquid_glass_iter: self.liquid_glass.iter().peekable(),
         }
     }
 }
@@ -209,6 +218,7 @@ pub(crate) enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    LiquidGlass,
 }
 
 pub(crate) enum PaintOperation {
@@ -228,6 +238,7 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    LiquidGlass(LiquidGlass),
 }
 
 #[expect(missing_docs)]
@@ -242,6 +253,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::LiquidGlass(glass) => &glass.bounds,
         }
     }
 
@@ -255,6 +267,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::LiquidGlass(glass) => &glass.content_mask,
         }
     }
 }
@@ -283,6 +296,8 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    liquid_glass_start: usize,
+    liquid_glass_iter: Peekable<slice::Iter<'a, LiquidGlass>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -315,6 +330,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            (
+                self.liquid_glass_iter.peek().map(|g| g.order),
+                PrimitiveKind::LiquidGlass,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -461,6 +480,23 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            PrimitiveKind::LiquidGlass => {
+                let batch_order = self.liquid_glass_iter.peek().unwrap().order;
+                let glass_start = self.liquid_glass_start;
+                let mut glass_end = glass_start + 1;
+                self.liquid_glass_iter.next();
+                while self
+                    .liquid_glass_iter
+                    .next_if(|glass| {
+                        glass.order == batch_order && (glass.order, batch_kind) < max_order_and_kind
+                    })
+                    .is_some()
+                {
+                    glass_end += 1;
+                }
+                self.liquid_glass_start = glass_end;
+                Some(PrimitiveBatch::LiquidGlass(glass_start..glass_end))
+            }
         }
     }
 }
@@ -493,6 +529,7 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    LiquidGlass(Range<usize>),
 }
 
 impl PrimitiveBatch {
@@ -525,6 +562,7 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            Self::LiquidGlass(range) => format!("liquid glass ({})", range.len()),
         }
     }
 }
@@ -966,5 +1004,244 @@ impl PathVertex<Pixels> {
             st_position: self.st_position,
             content_mask: self.content_mask.scale(factor),
         }
+    }
+}
+
+/// Refraction profile used by a [`LiquidGlass`] lens.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u32)]
+pub enum LiquidGlassBendMode {
+    /// Refraction concentrated along the beveled rim.
+    #[default]
+    Edge = 0,
+    /// Radial lens pull toward the center (used by frosted cards and dialogs).
+    Radial = 1,
+    /// Rounded bezel refraction profile.
+    Bezel = 2,
+}
+
+/// Bitmask flags controlling optical behavior on [`LiquidGlass`].
+pub struct LiquidGlassFlags;
+
+impl LiquidGlassFlags {
+    /// Sample and refract the backdrop texture (`clear` material when set, `tinted` when clear).
+    pub const TEXTURED: u32 = 1 << 0;
+    /// Start the drop shadow flush at the glass perimeter rather than offset outward.
+    pub const SHADOW_FLUSH: u32 = 1 << 1;
+    /// Lean the rim highlight toward the pointer light direction.
+    pub const CURSOR_LIGHT: u32 = 1 << 2;
+    /// Render an outer flat hairline stroke around the glass body.
+    pub const HAS_OUTLINE: u32 = 1 << 3;
+    /// Sample surrounding backdrop pixels for colored rim reflections.
+    pub const MIRROR_ENABLED: u32 = 1 << 4;
+}
+
+/// GPU-accelerated Liquid Glass primitive with SDF bevel refraction, chromatic dispersion,
+/// mipmapped frost blur, Fresnel rim lighting, and neighbor cohesion.
+///
+/// All scalar groups use explicit 16-byte `#[repr(C, align(16))]` layout so the slice can be
+/// uploaded directly to a WGSL storage buffer without padding discrepancies.
+#[derive(Debug, Copy, Clone, PartialEq)]
+#[repr(C, align(16))]
+pub struct LiquidGlass {
+    /// Draw order assigned by `Scene::insert_primitive`.
+    pub order: DrawOrder,
+    /// Refraction mode (`0` = Edge, `1` = Radial, `2` = Bezel).
+    pub bend_mode: u32,
+    /// Optical feature flags from [`LiquidGlassFlags`].
+    pub flags: u32,
+    /// Number of valid neighbor entries in `near_box` and `near_shape` (`0..=4`).
+    pub near_count: u32,
+    /// Full paint bounds in scaled device pixels (expanded for drop shadow and swell).
+    pub bounds: Bounds<ScaledPixels>,
+    /// Active scissor clip rect in scaled device pixels.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// Glass body bounds in scaled device pixels.
+    pub body_bounds: Bounds<ScaledPixels>,
+    /// Body corner radii (top_left, top_right, bottom_right, bottom_left) in scaled device pixels.
+    pub corner_radii: Corners<ScaledPixels>,
+    /// Smoothed field corner radii used for continuous edge normals.
+    pub field_radii: Corners<ScaledPixels>,
+    /// Underlying page surface sRGB RGBA color.
+    pub surface_color: [f32; 4],
+    /// Glass tint sRGB RGB color plus tint strength in alpha.
+    pub tint_color: [f32; 4],
+    /// Inner rim line sRGB RGB color plus alpha.
+    pub border_color: [f32; 4],
+    /// Outer hairline sRGB RGB color plus alpha.
+    pub outline_color: [f32; 4],
+    /// `[unit, device_px, css_px, bevel]` in design units (`120.0` nominal height).
+    pub metrics: [f32; 4],
+    /// `[band, refract, magnify, dispersion]`.
+    pub refraction_a: [f32; 4],
+    /// `[blur_center, blur_edge, frost, frost_blur]`.
+    pub refraction_b: [f32; 4],
+    /// `[frost_mix, frost_edge, saturation, bend_curve]`.
+    pub refraction_c: [f32; 4],
+    /// `[edge_band, edge_clear, strength, light_mix]`.
+    pub refraction_d: [f32; 4],
+    /// `[rim, rim_width, fresnel, inner_shading]`.
+    pub lighting_a: [f32; 4],
+    /// `[top_refl, top_base, caustic, border_width]`.
+    pub lighting_b: [f32; 4],
+    /// `[shadow_opacity, shadow_softness, shadow_offset, outline_width]`.
+    pub shadow_params: [f32; 4],
+    /// `[bezel_depth, bezel_bend, bezel_zoom, bezel_shine]`.
+    pub bezel_params: [f32; 4],
+    /// `[light_dir_x, light_dir_y, radial_x, radial_y]`.
+    pub dir_radial: [f32; 4],
+    /// `[mirror_line, mirror_band, mirror_depth, mirror_reach]` in design units (`0` disables).
+    pub mirror_params: [f32; 4],
+    /// Press glow `[local_x, local_y, radius, amount]` in design units.
+    pub glow: [f32; 4],
+    /// Pointer highlight `[local_x, local_y, radius, amount]` in design units.
+    pub pointer_light: [f32; 4],
+    /// Up to 4 neighbor boxes `[rel_cx, rel_cy, hx, hy]` in design units relative to body center.
+    pub near_box: [[f32; 4]; 4],
+    /// Up to 4 neighbor shapes `[radius, field_radius, bridge_softness, bevel]` in design units.
+    pub near_shape: [[f32; 4]; 4],
+}
+
+impl LiquidGlass {
+    /// Edge-concentrated refraction mode (`0`).
+    pub const BEND_EDGE: u32 = LiquidGlassBendMode::Edge as u32;
+    /// Radial lens refraction mode (`1`).
+    pub const BEND_RADIAL: u32 = LiquidGlassBendMode::Radial as u32;
+    /// Rounded bezel refraction mode (`2`).
+    pub const BEND_BEZEL: u32 = LiquidGlassBendMode::Bezel as u32;
+
+    /// Sample and refract the backdrop texture (`clear` material).
+    pub const FLAG_TEXTURED: u32 = LiquidGlassFlags::TEXTURED;
+    /// Start the drop shadow flush with the glass edge.
+    pub const FLAG_SHADOW_FLUSH: u32 = LiquidGlassFlags::SHADOW_FLUSH;
+    /// Aim rim lighting toward the pointer light direction.
+    pub const FLAG_CURSOR_LIGHT: u32 = LiquidGlassFlags::CURSOR_LIGHT;
+    /// Draw an outer hairline stroke around the glass body.
+    pub const FLAG_HAS_OUTLINE: u32 = LiquidGlassFlags::HAS_OUTLINE;
+    /// Sample surrounding pixels for colored rim reflections.
+    pub const FLAG_MIRROR_ENABLED: u32 = LiquidGlassFlags::MIRROR_ENABLED;
+}
+
+impl Default for LiquidGlass {
+    fn default() -> Self {
+        Self {
+            order: 0,
+            bend_mode: Self::BEND_EDGE,
+            flags: Self::FLAG_TEXTURED | Self::FLAG_CURSOR_LIGHT | Self::FLAG_MIRROR_ENABLED,
+            near_count: 0,
+            bounds: Bounds::default(),
+            content_mask: ContentMask::default(),
+            body_bounds: Bounds::default(),
+            corner_radii: Corners::default(),
+            field_radii: Corners::default(),
+            surface_color: [1.0, 1.0, 1.0, 1.0],
+            tint_color: [1.0, 1.0, 1.0, 0.0],
+            border_color: [1.0, 1.0, 1.0, 0.35],
+            outline_color: [0.0, 0.0, 0.0, 0.0],
+            metrics: [1.0, 1.0, 1.0, 62.0],
+            refraction_a: [21.7, 37.0, 0.0, 0.12],
+            refraction_b: [0.35, 2.2, 0.0, 0.0],
+            refraction_c: [1.0, 1.0, 1.0, 1.6],
+            refraction_d: [0.35, 0.65, 1.0, 1.0],
+            lighting_a: [0.55, 1.0, 0.02, 0.1],
+            lighting_b: [0.3, 0.02, 0.08, 1.0],
+            shadow_params: [0.12, 34.0, 22.0, 0.0],
+            bezel_params: [0.0, 0.0, 1.0, 0.0],
+            dir_radial: [0.70710677, -0.70710677, 0.0, 0.0],
+            mirror_params: [1.0, 0.7, 18.0, 66.0],
+            glow: [0.0, 0.0, 0.0, 0.0],
+            pointer_light: [0.0, 0.0, 0.0, 0.0],
+            near_box: [[0.0; 4]; 4],
+            near_shape: [[0.0; 4]; 4],
+        }
+    }
+}
+
+impl From<LiquidGlass> for Primitive {
+    fn from(glass: LiquidGlass) -> Self {
+        Primitive::LiquidGlass(glass)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Background, point, px, size};
+
+    #[test]
+    fn liquid_glass_layout_matches_wgsl_std430() {
+        assert_eq!(std::mem::size_of::<LiquidGlass>(), 496);
+        assert_eq!(std::mem::align_of::<LiquidGlass>(), 16);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, order), 0);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, bounds), 16);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, content_mask), 32);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, body_bounds), 48);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, corner_radii), 64);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, field_radii), 80);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, surface_color), 96);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, metrics), 160);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, mirror_params), 320);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, glow), 336);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, pointer_light), 352);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, near_box), 368);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, near_shape), 432);
+    }
+
+    fn make_glass(x: f32, y: f32, w: f32, h: f32) -> LiquidGlass {
+        let bounds = Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            size(ScaledPixels(w), ScaledPixels(h)),
+        );
+        LiquidGlass {
+            bounds,
+            body_bounds: bounds,
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    size(ScaledPixels(1000.0), ScaledPixels(1000.0)),
+                ),
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scene_batches_group_non_overlapping_glass_and_split_overlapping_glass() {
+        let mut scene = Scene::default();
+        // Backdrop quad covering the full area.
+        scene.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(800.0), ScaledPixels(600.0)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    size(ScaledPixels(800.0), ScaledPixels(600.0)),
+                ),
+            },
+            background: Background::from(crate::rgb(0x112233)),
+            border_color: crate::transparent_black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        });
+
+        // Two non-overlapping glass lenses on the same backdrop share one batch.
+        scene.insert_primitive(make_glass(20.0, 20.0, 120.0, 48.0));
+        scene.insert_primitive(make_glass(220.0, 20.0, 120.0, 48.0));
+
+        // A third glass lens overlapping the first gets a higher draw order and its own batch.
+        scene.insert_primitive(make_glass(60.0, 30.0, 200.0, 80.0));
+
+        scene.finish();
+        let batches: Vec<_> = scene.batches().collect();
+        assert_eq!(batches.len(), 3);
+        assert!(matches!(batches[0], PrimitiveBatch::Quads(ref r) if *r == (0..1)));
+        assert!(matches!(batches[1], PrimitiveBatch::LiquidGlass(ref r) if *r == (0..2)));
+        assert!(matches!(batches[2], PrimitiveBatch::LiquidGlass(ref r) if *r == (2..3)));
+
+        let _ = px(1.0);
     }
 }

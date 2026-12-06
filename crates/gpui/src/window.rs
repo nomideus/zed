@@ -4775,6 +4775,17 @@ impl Window {
         });
     }
 
+    /// Paint a Liquid Glass lens primitive into the scene for the next frame at the current z-index.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_liquid_glass(&mut self, mut glass: crate::LiquidGlass) {
+        self.invalidator.debug_assert_paint();
+
+        glass.content_mask = self.snapped_content_mask();
+        glass.near_count = glass.near_count.min(4);
+        self.next_frame.scene.insert_primitive(glass);
+    }
+
     /// Uploads new pixels for an image, retaining same-sized atlas tiles when possible.
     ///
     /// `data.id` must match the image already referenced by the current scene. Returns whether
