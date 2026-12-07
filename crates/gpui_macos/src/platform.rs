@@ -1607,9 +1607,7 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
         if deliver_accessibility {
             let platform_ptr = platform as *const MacPlatform as *mut c_void;
             // SAFETY: platform is registered with AppKit before did_finish_launching fires.
-            unsafe {
-                DispatchQueue::main().exec_async_f(platform_ptr, deliver_accessibility_display);
-            }
+            DispatchQueue::main().exec_async_f(platform_ptr, deliver_accessibility_display);
         }
         if let Some(callback) = callback {
             callback();
