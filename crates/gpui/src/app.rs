@@ -764,6 +764,7 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    system_reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     /// Whether the app was created by [`Application::new_inaccessible`]. No
@@ -867,6 +868,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                system_reduce_motion: false,
                 synced_animation_epoch,
                 accessibility_force_disabled: false,
 
@@ -917,6 +919,20 @@ impl App {
                     cx.system_wake_observers
                         .clone()
                         .retain(&(), move |callback| (callback)(cx));
+                }
+            }
+        }));
+
+        platform.on_reduce_motion_changed(Box::new({
+            let app = Rc::downgrade(&app);
+            move |reduce| {
+                if let Some(app) = app.upgrade() {
+                    app.borrow_mut().update(|cx| {
+                        if cx.system_reduce_motion != reduce {
+                            cx.system_reduce_motion = reduce;
+                            cx.refresh_windows();
+                        }
+                    });
                 }
             }
         }));
@@ -1056,11 +1072,12 @@ impl App {
     /// Returns whether non-essential animations (e.g. loading spinners) should
     /// be rendered in a static state instead of animating.
     pub fn reduce_motion(&self) -> bool {
-        self.reduce_motion
+        self.reduce_motion || self.system_reduce_motion
     }
 
     /// Sets whether non-essential animations (e.g. loading spinners) should be
     /// rendered in a static state instead of animating.
+    /// Passing false still honors a system request to reduce motion.
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         if self.reduce_motion != reduce_motion {
             self.reduce_motion = reduce_motion;
@@ -3120,6 +3137,21 @@ mod test {
             self.0.set(self.0.get() + 1);
             Empty
         }
+    }
+
+    #[gpui::test]
+    fn reduced_motion_honors_both_application_and_system_requests(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            assert!(!cx.reduce_motion());
+            cx.system_reduce_motion = true;
+            cx.set_reduce_motion(false);
+            assert!(cx.reduce_motion());
+            cx.set_reduce_motion(true);
+            cx.system_reduce_motion = false;
+            assert!(cx.reduce_motion());
+            cx.set_reduce_motion(false);
+            assert!(!cx.reduce_motion());
+        });
     }
 
     #[gpui::test]

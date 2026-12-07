@@ -853,6 +853,21 @@ impl WaylandClient {
         handle
             .insert_source(XDPEventSource::new(&common.background_executor), {
                 move |event, _, client| match event {
+                    XDPEvent::ReduceMotion(reduce) => {
+                        if let Some(client) = client.0.upgrade() {
+                            let callback = client
+                                .borrow_mut()
+                                .common
+                                .callbacks
+                                .reduce_motion_changed
+                                .take();
+                            if let Some(mut callback) = callback {
+                                callback(reduce);
+                                client.borrow_mut().common.callbacks.reduce_motion_changed =
+                                    Some(callback);
+                            }
+                        }
+                    }
                     XDPEvent::WindowAppearance(appearance) => {
                         if let Some(client) = client.0.upgrade() {
                             let mut client = client.borrow_mut();
