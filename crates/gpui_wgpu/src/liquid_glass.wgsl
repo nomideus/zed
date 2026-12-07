@@ -49,12 +49,20 @@ struct LiquidGlass {
     pointer_light: vec4<f32>, // [local_x, local_y, radius, amount]
     near_box: array<vec4<f32>, 4>,
     near_shape: array<vec4<f32>, 4>,
+    backdrop_rect: vec4<f32>, // [x, y, width, height] copied into t_backdrop, device px
+    opacity: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 }
 
 @group(0) @binding(0) var<uniform> globals: GlobalParams;
 @group(1) @binding(0) var<storage, read> b_liquid_glass: array<LiquidGlass>;
 @group(2) @binding(0) var t_backdrop: texture_2d<f32>;
 @group(2) @binding(1) var s_backdrop: sampler;
+
+// The frame region copied to t_backdrop's origin, set once per fragment.
+var<private> backdrop_rect: vec4<f32>;
 
 const FLAG_TEXTURED: u32 = 1u;
 const FLAG_SHADOW_FLUSH: u32 = 2u;
@@ -178,8 +186,9 @@ fn bevel_height(
 }
 
 fn to_uv_local(local_design: vec2<f32>, body_center_px: vec2<f32>, unit: f32) -> vec2<f32> {
-    let px = body_center_px + local_design * unit;
-    return clamp(px / max(globals.viewport_size, vec2<f32>(1.0)), vec2<f32>(0.0005), vec2<f32>(0.9995));
+    let px = body_center_px + local_design * unit - backdrop_rect.xy;
+    let texel = clamp(px, vec2<f32>(0.5), max(backdrop_rect.zw - vec2<f32>(0.5), vec2<f32>(0.5)));
+    return texel / vec2<f32>(textureDimensions(t_backdrop, 0));
 }
 
 fn sample_backdrop(uv: vec2<f32>, lod: f32, surface: vec3<f32>) -> vec3<f32> {
@@ -289,6 +298,7 @@ fn sample_frosted_radial(
 @fragment
 fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let glass = b_liquid_glass[input.glass_id];
+    backdrop_rect = glass.backdrop_rect;
     let unit = max(glass.metrics.x, 1e-4);
     let css_px = glass.metrics.z;
     let body_center_px = glass.body_bounds.origin + glass.body_bounds.size * 0.5;
@@ -381,7 +391,7 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
 
     let mask = 1.0 - smoothstep(-aa, aa, dist);
     if (mask <= 0.0) {
-        return outside_col;
+        return outside_col * glass.opacity;
     }
 
     // Surface normal from bevel height field and outward perimeter normal.
@@ -638,5 +648,5 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         }
     }
 
-    return mix(outside_col, vec4<f32>(clamp(glass_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0), mask);
+    return mix(outside_col, vec4<f32>(clamp(glass_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0), mask) * glass.opacity;
 }

@@ -16,6 +16,7 @@ mod macos_build {
 
     pub fn run() {
         let header_path = generate_shader_bindings();
+        translate_liquid_glass_shader();
 
         #[cfg(feature = "runtime_shaders")]
         emit_stitched_shaders(&header_path);
@@ -96,6 +97,78 @@ mod macos_build {
         output_path
     }
 
+    /// Translates `gpui_wgpu`'s Liquid Glass WGSL to MSL, so both backends run one
+    /// shader. Resource slots: globals `buffer(0)`, lenses `buffer(1)`, the lens
+    /// buffer's byte length `buffer(2)`, backdrop `texture(0)`, sampler `sampler(0)`.
+    fn translate_liquid_glass_shader() -> PathBuf {
+        use naga::back::msl;
+        use std::collections::BTreeMap;
+
+        let wgsl_path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("../gpui_wgpu/src/liquid_glass.wgsl");
+        println!("cargo:rerun-if-changed={}", wgsl_path.display());
+        let source = std::fs::read_to_string(&wgsl_path).expect("read liquid_glass.wgsl");
+        let module = naga::front::wgsl::parse_str(&source).expect("parse liquid_glass.wgsl");
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("validate liquid_glass.wgsl");
+
+        let binding = |group, binding| naga::ResourceBinding { group, binding };
+        let buffer = |slot| msl::BindTarget {
+            buffer: Some(slot),
+            ..Default::default()
+        };
+        let resources: msl::BindingMap = BTreeMap::from([
+            (binding(0, 0), buffer(0)),
+            (binding(1, 0), buffer(1)),
+            (
+                binding(2, 0),
+                msl::BindTarget {
+                    texture: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                binding(2, 1),
+                msl::BindTarget {
+                    sampler: Some(msl::BindSamplerTarget::Resource(0)),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        // The lens array is runtime-sized, so naga reads its byte length from `buffer(2)`.
+        let entry_point_resources = msl::EntryPointResources {
+            resources,
+            sizes_buffer: Some(2),
+            ..Default::default()
+        };
+        let options = msl::Options {
+            lang_version: (2, 1),
+            per_entry_point_map: ["vs_liquid_glass", "fs_liquid_glass"]
+                .into_iter()
+                .map(|name| (name.to_string(), entry_point_resources.clone()))
+                .collect(),
+            fake_missing_bindings: false,
+            force_loop_bounding: false,
+            ..Default::default()
+        };
+        let (msl_source, translation) =
+            msl::write_string(&module, &info, &options, &msl::PipelineOptions::default())
+                .expect("translate liquid_glass.wgsl to MSL");
+        // naga skips an entry point it cannot translate instead of failing.
+        for name in &translation.entry_point_names {
+            if let Err(error) = name {
+                panic!("liquid_glass.wgsl entry point did not translate to MSL: {error:?}");
+            }
+        }
+        let out_path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("liquid_glass.metal");
+        std::fs::write(&out_path, msl_source).expect("write liquid_glass.metal");
+        out_path
+    }
+
     /// Locate the gpui crate directory relative to this crate.
     fn find_gpui_crate_dir() -> PathBuf {
         gpui::GPUI_MANIFEST_DIR.into()
@@ -155,9 +228,35 @@ mod macos_build {
             process::exit(1);
         }
 
+        let glass_source_path =
+            PathBuf::from(env::var("OUT_DIR").unwrap()).join("liquid_glass.metal");
+        let glass_air_path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("liquid_glass.air");
+        let output = Command::new("xcrun")
+            .args([
+                "-sdk",
+                "macosx",
+                "metal",
+                "-gline-tables-only",
+                "-mmacosx-version-min=10.15.7",
+                "-c",
+            ])
+            .arg(&glass_source_path)
+            .arg("-o")
+            .arg(&glass_air_path)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            println!(
+                "cargo::error=liquid glass shader compilation failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            process::exit(1);
+        }
+
         let output = Command::new("xcrun")
             .args(["-sdk", "macosx", "metallib"])
             .arg(air_output_path)
+            .arg(glass_air_path)
             .arg("-o")
             .arg(metallib_output_path)
             .output()

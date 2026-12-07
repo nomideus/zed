@@ -198,6 +198,49 @@ impl Scene {
             liquid_glass_iter: self.liquid_glass.iter().peekable(),
         }
     }
+
+    /// Copies [`Scene::liquid_glass`] with `backdrop_rect` filled in for every batch.
+    ///
+    /// A renderer copies only that rect of the frame into its backdrop texture before a
+    /// [`PrimitiveBatch::LiquidGlass`], instead of the whole frame. All lenses in one batch
+    /// share the union of their sample bounds, clamped to the viewport.
+    pub fn liquid_glass_instances(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> Vec<LiquidGlass> {
+        let mut instances = self.liquid_glass.clone();
+        if instances.is_empty() {
+            return instances;
+        }
+        let viewport = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            Size::new(
+                ScaledPixels(viewport_width as f32),
+                ScaledPixels(viewport_height as f32),
+            ),
+        );
+        for batch in self.batches() {
+            let PrimitiveBatch::LiquidGlass(range) = batch else {
+                continue;
+            };
+            let region = instances[range.clone()]
+                .iter()
+                .map(LiquidGlass::backdrop_sample_bounds)
+                .reduce(|a, b| a.union(&b))
+                .unwrap_or_default()
+                .intersect(&viewport);
+            let x0 = region.origin.x.0.floor().max(0.0);
+            let y0 = region.origin.y.0.floor().max(0.0);
+            let x1 = (region.origin.x.0 + region.size.width.0).ceil();
+            let y1 = (region.origin.y.0 + region.size.height.0).ceil();
+            let rect = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
+            for glass in &mut instances[range] {
+                glass.backdrop_rect = rect;
+            }
+        }
+        instances
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
@@ -1100,6 +1143,13 @@ pub struct LiquidGlass {
     pub near_box: [[f32; 4]; 4],
     /// Up to 4 neighbor shapes `[radius, field_radius, bridge_softness, bevel]` in design units.
     pub near_shape: [[f32; 4]; 4],
+    /// `[x, y, width, height]` of the frame region the renderer copied into the backdrop
+    /// texture, in device pixels. Written by [`Scene::liquid_glass_instances`].
+    pub backdrop_rect: [f32; 4],
+    /// Opacity applied to the whole lens, including its shadow.
+    pub opacity: f32,
+    /// Keeps the struct a multiple of 16 bytes without implicit padding.
+    pub _padding: [f32; 3],
 }
 
 impl LiquidGlass {
@@ -1153,7 +1203,44 @@ impl Default for LiquidGlass {
             pointer_light: [0.0, 0.0, 0.0, 0.0],
             near_box: [[0.0; 4]; 4],
             near_shape: [[0.0; 4]; 4],
+            backdrop_rect: [0.0; 4],
+            opacity: 1.0,
+            _padding: [0.0; 3],
         }
+    }
+}
+
+impl LiquidGlass {
+    /// Device-pixel bounds of every backdrop texel the shader can sample for this lens.
+    ///
+    /// Every offset the shader applies is bounded by a parameter: refraction and bezel
+    /// pull, the frost kernel (2.5 sigma), the radial pull, and the mirror reach. The
+    /// sum is conservative, plus 64 px for the widest mip footprint.
+    pub fn backdrop_sample_bounds(&self) -> Bounds<ScaledPixels> {
+        let unit = self.metrics[0].max(1e-4);
+        let dispersion = 1.0 + self.refraction_a[3].abs();
+        let refract = self.refraction_a[1].abs() * dispersion;
+        let bezel = self.bezel_params[1].abs() * dispersion;
+        let frost = 2.5 * self.refraction_b[3].max(0.0) * self.refraction_c[1].max(1.0);
+        let radial = self.dir_radial[2].abs().max(self.dir_radial[3].abs());
+        let mirror = if self.flags & LiquidGlassFlags::MIRROR_ENABLED != 0 {
+            self.mirror_params[3].abs() * 1.8
+        } else {
+            0.0
+        };
+        let half = self
+            .body_bounds
+            .size
+            .width
+            .0
+            .max(self.body_bounds.size.height.0)
+            * 0.5;
+        let zoom = self.bezel_params[2].clamp(0.25, 8.0);
+        let zoom_out = half * (1.0 / zoom - 1.0).max(0.0);
+        let reach = (refract + bezel + frost + radial + mirror) * unit + zoom_out + 64.0;
+        self.body_bounds
+            .dilate(ScaledPixels(reach))
+            .union(&self.bounds)
     }
 }
 
@@ -1170,7 +1257,7 @@ mod tests {
 
     #[test]
     fn liquid_glass_layout_matches_wgsl_std430() {
-        assert_eq!(std::mem::size_of::<LiquidGlass>(), 496);
+        assert_eq!(std::mem::size_of::<LiquidGlass>(), 528);
         assert_eq!(std::mem::align_of::<LiquidGlass>(), 16);
         assert_eq!(std::mem::offset_of!(LiquidGlass, order), 0);
         assert_eq!(std::mem::offset_of!(LiquidGlass, bounds), 16);
@@ -1185,6 +1272,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(LiquidGlass, pointer_light), 352);
         assert_eq!(std::mem::offset_of!(LiquidGlass, near_box), 368);
         assert_eq!(std::mem::offset_of!(LiquidGlass, near_shape), 432);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, backdrop_rect), 496);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, opacity), 512);
     }
 
     fn make_glass(x: f32, y: f32, w: f32, h: f32) -> LiquidGlass {
@@ -1241,6 +1330,22 @@ mod tests {
         assert!(matches!(batches[0], PrimitiveBatch::Quads(ref r) if *r == (0..1)));
         assert!(matches!(batches[1], PrimitiveBatch::LiquidGlass(ref r) if *r == (0..2)));
         assert!(matches!(batches[2], PrimitiveBatch::LiquidGlass(ref r) if *r == (2..3)));
+
+        // Each batch copies only the union of its lenses' sample bounds, clamped to the
+        // viewport, and both lenses of the first batch share that rect.
+        let instances = scene.liquid_glass_instances(800, 600);
+        let first = instances[0].backdrop_rect;
+        assert_eq!(first, instances[1].backdrop_rect);
+        let first_union = instances[0]
+            .backdrop_sample_bounds()
+            .union(&instances[1].backdrop_sample_bounds());
+        assert_eq!(first[0], 0.0, "clamped to the viewport's left edge");
+        assert_eq!(
+            first[2],
+            (first_union.origin.x.0 + first_union.size.width.0).ceil()
+        );
+        assert!(first[2] < 800.0, "a batch must not copy the whole frame");
+        assert_ne!(instances[2].backdrop_rect, first);
 
         let _ = px(1.0);
     }

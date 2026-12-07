@@ -2,8 +2,8 @@ use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, Path, Point, PrimitiveBatch,
-    ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, LiquidGlass, Path, Point,
+    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -206,20 +206,32 @@ enum InstanceData {
     },
 }
 
-/// Persistent offscreen scene and mipmapped backdrop textures allocated lazily
-/// when a frame contains one or more `LiquidGlass` primitives.
+/// Offscreen scene texture allocated lazily when a frame contains `LiquidGlass`.
 struct GlassResources {
     width: u32,
     height: u32,
-    mip_count: u32,
     scene_texture: wgpu::Texture,
     scene_view: wgpu::TextureView,
     scene_blit_bind_group: wgpu::BindGroup,
-    backdrop_texture: wgpu::Texture,
-    backdrop_mip_views: Vec<wgpu::TextureView>,
-    backdrop_bind_group: wgpu::BindGroup,
+    backdrop: Option<GlassBackdrop>,
+}
+
+/// Mipmapped copy of one batch's backdrop region, placed at the texture origin.
+///
+/// Sized to the largest region seen since the last resize, rounded up to
+/// `GLASS_BACKDROP_GRANULARITY`, so a frame does not reallocate it per batch.
+struct GlassBackdrop {
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    texture: wgpu::Texture,
+    mip_views: Vec<wgpu::TextureView>,
+    bind_group: wgpu::BindGroup,
     mip_source_bind_groups: Vec<wgpu::BindGroup>,
 }
+
+const GLASS_BACKDROP_GRANULARITY: u32 = 64;
+const GLASS_BACKDROP_MAX_MIPS: u32 = 7;
 
 /// GPU resources that must be dropped together during device recovery.
 struct WgpuResources {
@@ -1349,9 +1361,11 @@ impl WgpuRenderer {
             if let Some(ref texture) = resources.path_msaa_texture {
                 texture.destroy();
             }
-            if let Some(ref glass) = resources.glass_resources {
+            if let Some(glass) = resources.glass_resources.take() {
                 glass.scene_texture.destroy();
-                glass.backdrop_texture.destroy();
+                if let Some(backdrop) = glass.backdrop {
+                    backdrop.texture.destroy();
+                }
             }
 
             if let Some(surface) = &resources.surface {
@@ -1406,7 +1420,6 @@ impl WgpuRenderer {
             return;
         }
 
-        let mip_count = ((width.max(height) as f32).log2().floor() as u32 + 1).clamp(1, 7);
         let scene_texture = resources.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glass_scene_texture"),
             size: wgpu::Extent3d {
@@ -1424,25 +1437,66 @@ impl WgpuRenderer {
             view_formats: &[],
         });
         let scene_view = scene_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let scene_blit_bind_group =
-            resources
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("glass_scene_blit_bind_group"),
-                    layout: &resources.bind_group_layouts.texture,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&scene_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&resources.glass_sampler),
-                        },
-                    ],
-                });
+        let scene_blit_bind_group = Self::glass_texture_bind_group(resources, &scene_view);
 
-        let backdrop_texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+        resources.glass_resources = Some(GlassResources {
+            width,
+            height,
+            scene_texture,
+            scene_view,
+            scene_blit_bind_group,
+            backdrop: None,
+        });
+    }
+
+    fn glass_texture_bind_group(
+        resources: &WgpuResources,
+        view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        resources
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("glass_texture_bind_group"),
+                layout: &resources.bind_group_layouts.texture,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&resources.glass_sampler),
+                    },
+                ],
+            })
+    }
+
+    /// Grows the backdrop texture so it holds every batch region of this frame.
+    fn ensure_glass_backdrop(&mut self, min_width: u32, min_height: u32) {
+        let format = self.surface_config.format;
+        let resources = self.resources_mut();
+        let Some(glass) = resources.glass_resources.as_ref() else {
+            return;
+        };
+        let round_up = |value: u32, limit: u32| {
+            value
+                .max(1)
+                .next_multiple_of(GLASS_BACKDROP_GRANULARITY)
+                .min(limit)
+        };
+        let width = round_up(min_width, glass.width);
+        let height = round_up(min_height, glass.height);
+        if glass
+            .backdrop
+            .as_ref()
+            .is_some_and(|b| b.width >= width && b.height >= height)
+        {
+            return;
+        }
+
+        let mip_count =
+            (u32::BITS - width.max(height).leading_zeros()).clamp(1, GLASS_BACKDROP_MAX_MIPS);
+        let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glass_backdrop_texture"),
             size: wgpu::Extent3d {
                 width,
@@ -1458,28 +1512,11 @@ impl WgpuRenderer {
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let backdrop_full_view =
-            backdrop_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let backdrop_bind_group = resources
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("glass_backdrop_bind_group"),
-                layout: &resources.bind_group_layouts.texture,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&backdrop_full_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&resources.glass_sampler),
-                    },
-                ],
-            });
-
-        let backdrop_mip_views: Vec<wgpu::TextureView> = (0..mip_count)
+        let full_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = Self::glass_texture_bind_group(resources, &full_view);
+        let mip_views: Vec<wgpu::TextureView> = (0..mip_count)
             .map(|mip| {
-                backdrop_texture.create_view(&wgpu::TextureViewDescriptor {
+                texture.create_view(&wgpu::TextureViewDescriptor {
                     label: Some("glass_backdrop_mip_view"),
                     base_mip_level: mip,
                     mip_level_count: Some(1),
@@ -1487,42 +1524,26 @@ impl WgpuRenderer {
                 })
             })
             .collect();
-
-        let mip_source_bind_groups: Vec<wgpu::BindGroup> = backdrop_mip_views
+        let mip_source_bind_groups = mip_views
             .iter()
             .take(mip_count.saturating_sub(1) as usize)
-            .map(|view| {
-                resources
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("glass_mip_src_bind_group"),
-                        layout: &resources.bind_group_layouts.texture,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&resources.glass_sampler),
-                            },
-                        ],
-                    })
-            })
+            .map(|view| Self::glass_texture_bind_group(resources, view))
             .collect();
 
-        resources.glass_resources = Some(GlassResources {
-            width,
-            height,
-            mip_count,
-            scene_texture,
-            scene_view,
-            scene_blit_bind_group,
-            backdrop_texture,
-            backdrop_mip_views,
-            backdrop_bind_group,
-            mip_source_bind_groups,
-        });
+        if let Some(glass) = resources.glass_resources.as_mut() {
+            if let Some(old) = glass.backdrop.take() {
+                old.texture.destroy();
+            }
+            glass.backdrop = Some(GlassBackdrop {
+                width,
+                height,
+                mip_count,
+                texture,
+                mip_views,
+                bind_group,
+                mip_source_bind_groups,
+            });
+        }
     }
 
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
@@ -1878,9 +1899,16 @@ impl WgpuRenderer {
     }
 
     fn record_frame(&mut self, scene: &Scene, frame_view: &wgpu::TextureView) -> Result<()> {
+        let use_glass_target =
+            !scene.liquid_glass.is_empty() && self.resources().pipelines.liquid_glass.is_some();
+        let liquid_glass = if use_glass_target {
+            scene.liquid_glass_instances(self.surface_config.width, self.surface_config.height)
+        } else {
+            Vec::new()
+        };
         let mut instance_offset = 0;
         let instance_bindings = self
-            .write_instances(scene, &mut instance_offset)
+            .write_instances(scene, &liquid_glass, &mut instance_offset)
             .with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites, {} liquid glass",
@@ -1895,10 +1923,13 @@ impl WgpuRenderer {
                 )
             })?;
 
-        let use_glass_target =
-            !scene.liquid_glass.is_empty() && self.resources().pipelines.liquid_glass.is_some();
         if use_glass_target {
             self.ensure_glass_resources();
+            let (max_width, max_height) =
+                liquid_glass.iter().fold((0.0f32, 0.0f32), |(w, h), g| {
+                    (w.max(g.backdrop_rect[2]), h.max(g.backdrop_rect[3]))
+                });
+            self.ensure_glass_backdrop(max_width as u32, max_height as u32);
         }
         let active_view: wgpu::TextureView = if use_glass_target {
             self.resources()
@@ -2026,7 +2057,10 @@ impl WgpuRenderer {
                             continue;
                         }
                         drop(pass);
-                        self.prepare_glass_backdrop(&mut encoder);
+                        self.prepare_glass_backdrop(
+                            &mut encoder,
+                            liquid_glass[range.start].backdrop_rect,
+                        );
 
                         pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("main_pass_after_glass_backdrop"),
@@ -2084,32 +2118,51 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    fn prepare_glass_backdrop(&self, encoder: &mut wgpu::CommandEncoder) {
+    /// Copies one batch's backdrop region to the backdrop origin and downsamples only
+    /// that corner of each mip.
+    fn prepare_glass_backdrop(&self, encoder: &mut wgpu::CommandEncoder, rect: [f32; 4]) {
         let resources = self.resources();
         let Some(glass) = resources.glass_resources.as_ref() else {
             return;
         };
+        let Some(backdrop) = glass.backdrop.as_ref() else {
+            return;
+        };
+        let x = (rect[0] as u32).min(glass.width);
+        let y = (rect[1] as u32).min(glass.height);
+        let width = (rect[2] as u32).min(glass.width - x).min(backdrop.width);
+        let height = (rect[3] as u32).min(glass.height - y).min(backdrop.height);
+        if width == 0 || height == 0 {
+            return;
+        }
 
         encoder.copy_texture_to_texture(
-            glass.scene_texture.as_image_copy(),
             wgpu::TexelCopyTextureInfo {
-                texture: &glass.backdrop_texture,
+                texture: &glass.scene_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &backdrop.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::Extent3d {
-                width: glass.width,
-                height: glass.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
         );
 
-        for mip in 1..glass.mip_count as usize {
+        for mip in 1..backdrop.mip_count as usize {
+            let mip_width = (backdrop.width >> mip).max(1);
+            let mip_height = (backdrop.height >> mip).max(1);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("glass_backdrop_downsample"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &glass.backdrop_mip_views[mip],
+                    view: &backdrop.mip_views[mip],
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -2120,8 +2173,14 @@ impl WgpuRenderer {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
+            pass.set_scissor_rect(
+                0,
+                0,
+                width.div_ceil(1 << mip).clamp(1, mip_width),
+                height.div_ceil(1 << mip).clamp(1, mip_height),
+            );
             pass.set_pipeline(&resources.pipelines.glass_blit);
-            pass.set_bind_group(0, &glass.mip_source_bind_groups[mip - 1], &[]);
+            pass.set_bind_group(0, &backdrop.mip_source_bind_groups[mip - 1], &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -2139,13 +2198,17 @@ impl WgpuRenderer {
         let Some(pipeline) = resources.pipelines.liquid_glass.as_ref() else {
             return;
         };
-        let Some(glass) = resources.glass_resources.as_ref() else {
+        let Some(backdrop) = resources
+            .glass_resources
+            .as_ref()
+            .and_then(|glass| glass.backdrop.as_ref())
+        else {
             return;
         };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &resources.globals_bind_group, &[]);
         pass.set_bind_group(1, &instances.bind_group, &[]);
-        pass.set_bind_group(2, &glass.backdrop_bind_group, &[]);
+        pass.set_bind_group(2, &backdrop.bind_group, &[]);
         pass.draw(
             0..4,
             instances.first_instance + range.start..instances.first_instance + range.end,
@@ -2208,6 +2271,7 @@ impl WgpuRenderer {
     fn write_instances(
         &mut self,
         scene: &Scene,
+        liquid_glass: &[LiquidGlass],
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
         Ok(InstanceBindings {
@@ -2244,7 +2308,7 @@ impl WgpuRenderer {
             liquid_glass: self.write_instance_binding(
                 "liquid_glass_bind_group",
                 instance_offset,
-                &scene.liquid_glass,
+                liquid_glass,
             )?,
         })
     }
@@ -2923,7 +2987,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 24 * 4);
-        assert_eq!(std::mem::size_of::<LiquidGlass>(), 124 * 4);
+        assert_eq!(std::mem::size_of::<LiquidGlass>(), 132 * 4);
     }
 
     // gpui-ce samples an RGBA wgpu texture, not YCbCr video planes.

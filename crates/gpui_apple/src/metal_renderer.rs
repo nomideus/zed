@@ -7,8 +7,8 @@ use cocoa::{
     quartzcore::AutoresizingMask,
 };
 use gpui::{
-    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
+    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, LiquidGlass, PaintSurface, Path,
+    Point, PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -34,6 +34,14 @@ pub(crate) type PointF = gpui::Point<f32>;
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
 #[cfg(feature = "runtime_shaders")]
 const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
+/// `gpui_wgpu`'s Liquid Glass WGSL, translated by naga in `build.rs`.
+#[cfg(feature = "runtime_shaders")]
+const LIQUID_GLASS_SOURCE_FILE: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/liquid_glass.metal"));
+/// Backdrop textures grow in steps of this many pixels, so a resizing lens does not
+/// reallocate every frame.
+const GLASS_BACKDROP_GRANULARITY: u64 = 64;
+const GLASS_BACKDROP_MAX_MIPS: u64 = 7;
 // Use 4x MSAA, all devices support it.
 // https://developer.apple.com/documentation/metal/mtldevice/1433355-supportstexturesamplecount
 const PATH_SAMPLE_COUNT: u32 = 4;
@@ -126,6 +134,14 @@ pub struct MetalRenderer {
     monochrome_sprites_pipeline_state: metal::RenderPipelineState,
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
     surfaces_pipeline_state: metal::RenderPipelineState,
+    liquid_glass_pipeline_state: metal::RenderPipelineState,
+    glass_blit_pipeline_state: metal::RenderPipelineState,
+    glass_sampler: metal::SamplerState,
+    /// Render target for frames with Liquid Glass when the output texture is
+    /// framebuffer-only, because lenses copy from what was already drawn.
+    glass_scene_texture: Option<metal::Texture>,
+    /// One batch's backdrop region, copied to the origin and mipmapped.
+    glass_backdrop_texture: Option<metal::Texture>,
     unit_vertices: metal::Buffer,
     #[allow(clippy::arc_with_non_send_sync)]
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -340,6 +356,38 @@ impl MetalRenderer {
             pixel_format,
         );
 
+        #[cfg(feature = "runtime_shaders")]
+        let glass_library = device
+            .new_library_with_source(LIQUID_GLASS_SOURCE_FILE, &metal::CompileOptions::new())
+            .expect("error building liquid glass metal library");
+        #[cfg(not(feature = "runtime_shaders"))]
+        let glass_library = library.clone();
+        let liquid_glass_pipeline_state = build_premultiplied_pipeline_state(
+            &device,
+            &glass_library,
+            "liquid_glass",
+            "vs_liquid_glass",
+            "fs_liquid_glass",
+            pixel_format,
+        );
+        let glass_blit_pipeline_state = build_opaque_pipeline_state(
+            &device,
+            &library,
+            "glass_blit",
+            "glass_blit_vertex",
+            "glass_blit_fragment",
+            pixel_format,
+        );
+        let glass_sampler = {
+            let descriptor = metal::SamplerDescriptor::new();
+            descriptor.set_min_filter(metal::MTLSamplerMinMagFilter::Linear);
+            descriptor.set_mag_filter(metal::MTLSamplerMinMagFilter::Linear);
+            descriptor.set_mip_filter(metal::MTLSamplerMipFilter::Linear);
+            descriptor.set_address_mode_s(metal::MTLSamplerAddressMode::ClampToEdge);
+            descriptor.set_address_mode_t(metal::MTLSamplerAddressMode::ClampToEdge);
+            device.new_sampler(&descriptor)
+        };
+
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
         let core_video_texture_cache =
@@ -361,6 +409,11 @@ impl MetalRenderer {
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
+            liquid_glass_pipeline_state,
+            glass_blit_pipeline_state,
+            glass_sampler,
+            glass_scene_texture: None,
+            glass_backdrop_texture: None,
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -516,7 +569,11 @@ impl MetalRenderer {
             &self.instance_buffer_pool,
             self.is_unified_memory,
         );
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
+        let liquid_glass = scene.liquid_glass_instances(
+            viewport_size.width.0.max(0) as u32,
+            viewport_size.height.0.max(0) as u32,
+        );
+        let instance_bindings = write_instances(scene, &liquid_glass, &mut writer).with_context(|| {
             format!(
                 "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
                 scene.paths.len(),
@@ -530,6 +587,7 @@ impl MetalRenderer {
         })?;
         let command_buffer = self.draw_primitives_to_texture(
             scene,
+            &liquid_glass,
             &instance_bindings,
             &mut writer,
             texture,
@@ -741,14 +799,30 @@ impl MetalRenderer {
     fn draw_primitives_to_texture(
         &mut self,
         scene: &Scene,
+        liquid_glass: &[LiquidGlass],
         instance_bindings: &InstanceBindings,
         writer: &mut InstanceBufferWriter,
-        texture: &metal::TextureRef,
+        output_texture: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
     ) -> Result<metal::CommandBuffer> {
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue.new_command_buffer();
         let alpha = if self.opaque { 1. } else { 0. };
+
+        // A lens samples what was drawn before it, and a framebuffer-only drawable
+        // cannot be a copy source, so such frames render offscreen first.
+        let glass_scene_texture = if !liquid_glass.is_empty() && output_texture.framebuffer_only() {
+            Some(self.ensure_glass_scene_texture(viewport_size))
+        } else {
+            None
+        };
+        if !liquid_glass.is_empty() {
+            let (width, height) = liquid_glass.iter().fold((0.0f32, 0.0f32), |(w, h), g| {
+                (w.max(g.backdrop_rect[2]), h.max(g.backdrop_rect[3]))
+            });
+            self.ensure_glass_backdrop_texture(width as u64, height as u64, viewport_size);
+        }
+        let texture: &metal::TextureRef = glass_scene_texture.as_deref().unwrap_or(output_texture);
 
         let mut command_encoder = new_command_encoder_for_texture(
             command_buffer,
@@ -821,17 +895,209 @@ impl MetalRenderer {
                     viewport_size,
                     command_encoder,
                 ),
-                PrimitiveBatch::LiquidGlass(_) => {}
+                PrimitiveBatch::LiquidGlass(range) => {
+                    command_encoder.end_encoding();
+                    self.prepare_glass_backdrop(
+                        command_buffer,
+                        texture,
+                        liquid_glass[range.start].backdrop_rect,
+                    );
+                    command_encoder = new_command_encoder_for_texture(
+                        command_buffer,
+                        texture,
+                        viewport_size,
+                        None,
+                    );
+                    self.draw_liquid_glass(
+                        range,
+                        liquid_glass.len(),
+                        instance_bindings,
+                        viewport_size,
+                        command_encoder,
+                    );
+                }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
 
         command_encoder.end_encoding();
 
+        if let Some(scene_texture) = &glass_scene_texture {
+            let render_pass_descriptor = metal::RenderPassDescriptor::new();
+            let color_attachment = render_pass_descriptor
+                .color_attachments()
+                .object_at(0)
+                .unwrap();
+            color_attachment.set_texture(Some(output_texture));
+            color_attachment.set_load_action(metal::MTLLoadAction::DontCare);
+            color_attachment.set_store_action(metal::MTLStoreAction::Store);
+            let blit = command_buffer.new_render_command_encoder(render_pass_descriptor);
+            blit.set_render_pipeline_state(&self.glass_blit_pipeline_state);
+            blit.set_fragment_texture(0, Some(scene_texture));
+            blit.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+            blit.end_encoding();
+        }
+
         // Dynamic atlas updates use CPU replacement, so retain the newest
         // submission as a fence until the GPU has finished sampling it.
         self.sprite_atlas.track_submission(command_buffer);
         Ok(command_buffer.to_owned())
+    }
+
+    fn ensure_glass_scene_texture(&mut self, viewport_size: Size<DevicePixels>) -> metal::Texture {
+        let width = viewport_size.width.0.max(1) as u64;
+        let height = viewport_size.height.0.max(1) as u64;
+        if let Some(texture) = &self.glass_scene_texture
+            && texture.width() == width
+            && texture.height() == height
+        {
+            return texture.clone();
+        }
+        let descriptor = metal::TextureDescriptor::new();
+        descriptor.set_width(width);
+        descriptor.set_height(height);
+        descriptor.set_pixel_format(self.pixel_format);
+        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+        descriptor
+            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+        let texture = self.device.new_texture(&descriptor);
+        self.glass_scene_texture = Some(texture.clone());
+        texture
+    }
+
+    /// Grows the backdrop texture so it holds every batch region of this frame.
+    fn ensure_glass_backdrop_texture(
+        &mut self,
+        min_width: u64,
+        min_height: u64,
+        viewport_size: Size<DevicePixels>,
+    ) {
+        let round_up = |value: u64, limit: i32| {
+            value
+                .max(1)
+                .next_multiple_of(GLASS_BACKDROP_GRANULARITY)
+                .min(limit.max(1) as u64)
+        };
+        let width = round_up(min_width, viewport_size.width.0);
+        let height = round_up(min_height, viewport_size.height.0);
+        if self
+            .glass_backdrop_texture
+            .as_ref()
+            .is_some_and(|texture| texture.width() >= width && texture.height() >= height)
+        {
+            return;
+        }
+        let mip_count = (u64::BITS - width.max(height).leading_zeros()) as u64;
+        let descriptor = metal::TextureDescriptor::new();
+        descriptor.set_width(width);
+        descriptor.set_height(height);
+        descriptor.set_mipmap_level_count(mip_count.clamp(1, GLASS_BACKDROP_MAX_MIPS));
+        descriptor.set_pixel_format(self.pixel_format);
+        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+        descriptor.set_usage(metal::MTLTextureUsage::ShaderRead);
+        self.glass_backdrop_texture = Some(self.device.new_texture(&descriptor));
+    }
+
+    /// Copies one batch's backdrop region to the backdrop origin and rebuilds its mips.
+    fn prepare_glass_backdrop(
+        &self,
+        command_buffer: &metal::CommandBufferRef,
+        scene_texture: &metal::TextureRef,
+        rect: [f32; 4],
+    ) {
+        let Some(backdrop) = &self.glass_backdrop_texture else {
+            return;
+        };
+        let x = (rect[0] as u64).min(scene_texture.width());
+        let y = (rect[1] as u64).min(scene_texture.height());
+        let width = (rect[2] as u64)
+            .min(scene_texture.width() - x)
+            .min(backdrop.width());
+        let height = (rect[3] as u64)
+            .min(scene_texture.height() - y)
+            .min(backdrop.height());
+        if width == 0 || height == 0 {
+            return;
+        }
+        let blit = command_buffer.new_blit_command_encoder();
+        blit.copy_from_texture(
+            scene_texture,
+            0,
+            0,
+            metal::MTLOrigin { x, y, z: 0 },
+            metal::MTLSize {
+                width,
+                height,
+                depth: 1,
+            },
+            backdrop,
+            0,
+            0,
+            metal::MTLOrigin { x: 0, y: 0, z: 0 },
+        );
+        if backdrop.mipmap_level_count() > 1 {
+            blit.generate_mipmaps(backdrop);
+        }
+        blit.end_encoding();
+    }
+
+    fn draw_liquid_glass(
+        &self,
+        range: Range<usize>,
+        liquid_glass_count: usize,
+        instance_bindings: &InstanceBindings,
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &metal::RenderCommandEncoderRef,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        // Matches `GlobalParams` in liquid_glass.wgsl.
+        let globals: [u32; 4] = [
+            (viewport_size.width.0 as f32).to_bits(),
+            (viewport_size.height.0 as f32).to_bits(),
+            1,
+            0,
+        ];
+        // naga's `_mslBufferSizes`: the byte length of the bound lens array.
+        let buffer_sizes: [u32; 1] = [(liquid_glass_count * mem::size_of::<LiquidGlass>()) as u32];
+        command_encoder.set_render_pipeline_state(&self.liquid_glass_pipeline_state);
+        for set_bytes in [
+            metal::RenderCommandEncoderRef::set_vertex_bytes,
+            metal::RenderCommandEncoderRef::set_fragment_bytes,
+        ] {
+            set_bytes(
+                command_encoder,
+                0,
+                mem::size_of_val(&globals) as u64,
+                globals.as_ptr() as *const _,
+            );
+            set_bytes(
+                command_encoder,
+                2,
+                mem::size_of_val(&buffer_sizes) as u64,
+                buffer_sizes.as_ptr() as *const _,
+            );
+        }
+        command_encoder.set_vertex_buffer(
+            1,
+            Some(&instance_bindings.liquid_glass.buffer),
+            instance_bindings.liquid_glass.offset as u64,
+        );
+        command_encoder.set_fragment_buffer(
+            1,
+            Some(&instance_bindings.liquid_glass.buffer),
+            instance_bindings.liquid_glass.offset as u64,
+        );
+        command_encoder.set_fragment_texture(0, self.glass_backdrop_texture.as_deref());
+        command_encoder.set_fragment_sampler_state(0, Some(&self.glass_sampler));
+        command_encoder.draw_primitives_instanced_base_instance(
+            metal::MTLPrimitiveType::TriangleStrip,
+            0,
+            4,
+            range.len() as u64,
+            range.start as u64,
+        );
     }
 
     fn draw_paths_to_intermediate(
@@ -1394,6 +1660,70 @@ fn build_pipeline_state(
         .expect("could not create render pipeline state")
 }
 
+/// Blends premultiplied color, which the Liquid Glass shader emits.
+fn build_premultiplied_pipeline_state(
+    device: &metal::DeviceRef,
+    library: &metal::LibraryRef,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    pixel_format: metal::MTLPixelFormat,
+) -> metal::RenderPipelineState {
+    let vertex_fn = library
+        .get_function(vertex_fn_name, None)
+        .expect("error locating vertex function");
+    let fragment_fn = library
+        .get_function(fragment_fn_name, None)
+        .expect("error locating fragment function");
+
+    let descriptor = metal::RenderPipelineDescriptor::new();
+    descriptor.set_label(label);
+    descriptor.set_vertex_function(Some(vertex_fn.as_ref()));
+    descriptor.set_fragment_function(Some(fragment_fn.as_ref()));
+    let color_attachment = descriptor.color_attachments().object_at(0).unwrap();
+    color_attachment.set_pixel_format(pixel_format);
+    color_attachment.set_blending_enabled(true);
+    color_attachment.set_rgb_blend_operation(metal::MTLBlendOperation::Add);
+    color_attachment.set_alpha_blend_operation(metal::MTLBlendOperation::Add);
+    color_attachment.set_source_rgb_blend_factor(metal::MTLBlendFactor::One);
+    color_attachment.set_source_alpha_blend_factor(metal::MTLBlendFactor::One);
+    color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
+
+    device
+        .new_render_pipeline_state(&descriptor)
+        .expect("could not create render pipeline state")
+}
+
+/// Overwrites the target, for copying the offscreen glass frame to the drawable.
+fn build_opaque_pipeline_state(
+    device: &metal::DeviceRef,
+    library: &metal::LibraryRef,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    pixel_format: metal::MTLPixelFormat,
+) -> metal::RenderPipelineState {
+    let vertex_fn = library
+        .get_function(vertex_fn_name, None)
+        .expect("error locating vertex function");
+    let fragment_fn = library
+        .get_function(fragment_fn_name, None)
+        .expect("error locating fragment function");
+
+    let descriptor = metal::RenderPipelineDescriptor::new();
+    descriptor.set_label(label);
+    descriptor.set_vertex_function(Some(vertex_fn.as_ref()));
+    descriptor.set_fragment_function(Some(fragment_fn.as_ref()));
+    let color_attachment = descriptor.color_attachments().object_at(0).unwrap();
+    color_attachment.set_pixel_format(pixel_format);
+    color_attachment.set_blending_enabled(false);
+
+    device
+        .new_render_pipeline_state(&descriptor)
+        .expect("could not create render pipeline state")
+}
+
 fn build_path_sprite_pipeline_state(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,
@@ -1480,10 +1810,16 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
+    liquid_glass: InstanceBinding,
 }
 
-fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
+fn write_instances(
+    scene: &Scene,
+    liquid_glass: &[LiquidGlass],
+    writer: &mut InstanceBufferWriter,
+) -> Result<InstanceBindings> {
     Ok(InstanceBindings {
+        liquid_glass: writer.write(liquid_glass)?,
         quads: writer.write(&scene.quads)?,
         shadows: writer.write(&scene.shadows)?,
         underlines: writer.write(&scene.underlines)?,
@@ -1717,5 +2053,126 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{BorderStyle, Corners, Edges, Quad, rgb, transparent_black};
+
+    const SIZE: i32 = 256;
+
+    fn mask() -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(SIZE as f32), ScaledPixels(SIZE as f32)),
+            ),
+        }
+    }
+
+    fn stripes(scene: &mut Scene) {
+        for column in 0..16 {
+            scene.insert_primitive(Quad {
+                order: 0,
+                border_style: BorderStyle::Solid,
+                bounds: Bounds::new(
+                    point(ScaledPixels(column as f32 * 16.0), ScaledPixels(0.0)),
+                    size(ScaledPixels(16.0), ScaledPixels(SIZE as f32)),
+                ),
+                content_mask: mask(),
+                background: if column % 2 == 0 {
+                    rgb(0xe63946)
+                } else {
+                    rgb(0x1d3557)
+                }
+                .into(),
+                border_color: transparent_black(),
+                corner_radii: Corners::default(),
+                border_widths: Edges::default(),
+            });
+        }
+    }
+
+    fn lens(opacity: f32) -> LiquidGlass {
+        let unit = 48.0 / 120.0;
+        LiquidGlass {
+            bounds: Bounds::new(
+                point(ScaledPixels(32.0), ScaledPixels(84.0)),
+                size(ScaledPixels(192.0), ScaledPixels(112.0)),
+            ),
+            body_bounds: Bounds::new(
+                point(ScaledPixels(56.0), ScaledPixels(104.0)),
+                size(ScaledPixels(144.0), ScaledPixels(48.0)),
+            ),
+            content_mask: mask(),
+            corner_radii: Corners::all(ScaledPixels(24.0)),
+            field_radii: Corners::all(ScaledPixels(24.0)),
+            metrics: [unit, 1.0 / unit, 1.0 / unit, 62.0],
+            opacity,
+            ..Default::default()
+        }
+    }
+
+    fn render(glass: Option<LiquidGlass>) -> RgbaImage {
+        let mut renderer = MetalRenderer::new_headless(
+            Arc::new(Mutex::new(InstanceBufferPool::default())),
+            MTLPixelFormat::BGRA8Unorm,
+        );
+        let mut scene = Scene::default();
+        stripes(&mut scene);
+        if let Some(glass) = glass {
+            scene.insert_primitive(glass);
+        }
+        scene.finish();
+        renderer
+            .render_scene_to_image(&scene, size(DevicePixels(SIZE), DevicePixels(SIZE)))
+            .expect("render")
+    }
+
+    #[test]
+    fn liquid_glass_refracts_the_backdrop_on_metal() {
+        let plain = render(None);
+        let glass = render(Some(lens(1.0)));
+        let luma = |p: &image::Rgba<u8>| p[0] as u32 + p[1] as u32 + p[2] as u32;
+
+        assert_eq!(glass.get_pixel(8, 8), plain.get_pixel(8, 8));
+        let refracted = (58..198)
+            .filter(|&x| glass.get_pixel(x, 110) != plain.get_pixel(x, 110))
+            .count();
+        assert!(
+            refracted > 80,
+            "only {refracted} pixels changed across the lens"
+        );
+        assert!(
+            luma(glass.get_pixel(128, 162)) < luma(plain.get_pixel(128, 162)),
+            "the drop shadow below the lens must darken the backdrop"
+        );
+    }
+
+    #[test]
+    fn liquid_glass_opacity_scales_the_whole_lens_on_metal() {
+        let plain = render(None);
+        let hidden = render(Some(lens(0.0)));
+        assert_eq!(
+            hidden, plain,
+            "a lens at opacity 0 must leave the frame untouched"
+        );
+
+        let full = render(Some(lens(1.0)));
+        let half = render(Some(lens(0.5)));
+        let (x, y) = (128, 128);
+        for channel in 0..3 {
+            let (p, h, f) = (
+                plain.get_pixel(x, y)[channel] as i32,
+                half.get_pixel(x, y)[channel] as i32,
+                full.get_pixel(x, y)[channel] as i32,
+            );
+            assert!(
+                (h - (p + f) / 2).abs() <= 2,
+                "channel {channel}: half opacity {h} is not between {p} and {f}"
+            );
+        }
     }
 }

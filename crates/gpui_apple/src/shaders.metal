@@ -1280,3 +1280,20 @@ float4 fill_color(Background background,
 
   return color;
 }
+
+// Copies the offscreen Liquid Glass frame to a framebuffer-only drawable.
+struct GlassBlitVarying {
+  float4 position [[position]];
+};
+
+vertex GlassBlitVarying glass_blit_vertex(uint vertex_id [[vertex_id]]) {
+  float2 uv = float2((vertex_id << 1) & 2, vertex_id & 2);
+  GlassBlitVarying out;
+  out.position = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+  return out;
+}
+
+fragment float4 glass_blit_fragment(GlassBlitVarying input [[stage_in]],
+                                    texture2d<float> scene [[texture(0)]]) {
+  return scene.read(uint2(input.position.xy));
+}

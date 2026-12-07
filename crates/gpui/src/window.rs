@@ -4783,6 +4783,10 @@ impl Window {
 
         glass.content_mask = self.snapped_content_mask();
         glass.near_count = glass.near_count.min(4);
+        glass.opacity *= self.element_opacity();
+        if glass.opacity <= 0.0 {
+            return;
+        }
         self.next_frame.scene.insert_primitive(glass);
     }
 
