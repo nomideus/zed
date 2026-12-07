@@ -2,8 +2,9 @@ use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, LiquidGlass, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, LiquidGlass,
+    LiquidGlassBackdropGroup, Path, Point, PrimitiveBatch, ScaledPixels, Scene, Size,
+    get_gamma_correction_ratios,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -311,6 +312,8 @@ pub struct WgpuRenderer {
     needs_redraw: bool,
     /// Reused each frame for the batch-annotated copy of `Scene::liquid_glass`.
     liquid_glass_scratch: Vec<LiquidGlass>,
+    /// Reused each frame for planned `LiquidGlass` backdrop snapshot groups.
+    liquid_glass_groups_scratch: Vec<LiquidGlassBackdropGroup>,
 }
 
 impl WgpuRenderer {
@@ -745,6 +748,7 @@ impl WgpuRenderer {
             surface_configured: true,
             needs_redraw: false,
             liquid_glass_scratch: Vec::new(),
+            liquid_glass_groups_scratch: Vec::new(),
         })
     }
 
@@ -1931,14 +1935,17 @@ impl WgpuRenderer {
             !scene.liquid_glass.is_empty() && self.resources().pipelines.liquid_glass.is_some();
         // Taken out of self for the frame, since recording borrows self mutably.
         let mut liquid_glass = std::mem::take(&mut self.liquid_glass_scratch);
+        let mut liquid_glass_groups = std::mem::take(&mut self.liquid_glass_groups_scratch);
         if use_glass_target {
-            scene.fill_liquid_glass_instances(
+            scene.plan_liquid_glass_batches(
                 self.surface_config.width,
                 self.surface_config.height,
                 &mut liquid_glass,
+                &mut liquid_glass_groups,
             );
         } else {
             liquid_glass.clear();
+            liquid_glass_groups.clear();
         }
         let mut instance_offset = 0;
         let instance_bindings = self
@@ -1984,6 +1991,7 @@ impl WgpuRenderer {
                 });
 
         {
+            let mut next_group_idx = 0usize;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2090,28 +2098,36 @@ impl WgpuRenderer {
                         if !use_glass_target || range.is_empty() {
                             continue;
                         }
-                        drop(pass);
-                        self.prepare_glass_backdrop(
-                            &mut encoder,
-                            &instance_bindings.liquid_glass,
-                            range.start as u32,
-                            liquid_glass[range.start].backdrop_rect,
-                        );
+                        if liquid_glass_groups
+                            .get(next_group_idx)
+                            .is_some_and(|group| group.first_instance == range.start as u32)
+                        {
+                            let group = liquid_glass_groups[next_group_idx];
+                            next_group_idx += 1;
+                            drop(pass);
+                            self.prepare_glass_backdrop(
+                                &mut encoder,
+                                &instance_bindings.liquid_glass,
+                                group.first_instance,
+                                group.rect,
+                                group.mip_count,
+                            );
 
-                        pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("main_pass_after_glass_backdrop"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &active_view,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                                depth_slice: None,
-                            })],
-                            depth_stencil_attachment: None,
-                            ..Default::default()
-                        });
+                            pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("main_pass_after_glass_backdrop"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &active_view,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                    depth_slice: None,
+                                })],
+                                depth_stencil_attachment: None,
+                                ..Default::default()
+                            });
+                        }
 
                         self.draw_liquid_glass(
                             &instance_bindings.liquid_glass,
@@ -2152,16 +2168,18 @@ impl WgpuRenderer {
             .queue
             .submit(std::iter::once(encoder.finish()));
         self.liquid_glass_scratch = liquid_glass;
+        self.liquid_glass_groups_scratch = liquid_glass_groups;
         Ok(())
     }
 
-    /// Copies a batch region with edge extension, then rebuilds the mip chain.
+    /// Copies a batch region with edge extension, then rebuilds the required mip chain.
     fn prepare_glass_backdrop(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         instances: &InstanceBinding,
         first: u32,
         rect: [f32; 4],
+        needed_mips: u32,
     ) {
         let resources = self.resources();
         let Some(glass) = resources.glass_resources.as_ref() else {
@@ -2176,7 +2194,8 @@ impl WgpuRenderer {
         // Only the batch's corner of each mip is ever sampled, so a small batch after a
         // large one does not rebuild the whole cache. The corner is the rect plus one
         // top-mip texel, rounded to whole top-mip texels so every level halves it exactly.
-        let step = 1u32 << (backdrop.mip_count - 1);
+        let used_mips = needed_mips.clamp(1, backdrop.mip_count);
+        let step = 1u32 << (used_mips - 1);
         let active = |extent: f32, limit: u32| {
             (extent.max(0.0).ceil() as u32 + step)
                 .next_multiple_of(step)
@@ -2207,7 +2226,7 @@ impl WgpuRenderer {
             pass.draw(0..3, first..first + 1);
         }
 
-        for mip in 1..backdrop.mip_count as usize {
+        for mip in 1..used_mips as usize {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("glass_backdrop_downsample"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3816,5 +3835,99 @@ mod tests {
         if let Some(out_path) = std::env::var_os("GPUI_LIQUID_GLASS_DUMP_PNG") {
             write_uncompressed_png(std::path::Path::new(&out_path), 512, 256, &show_pixels);
         }
+    }
+
+    #[test]
+    fn liquid_glass_shared_group_and_nested_overlap_render_correctly() {
+        let context = WgpuContext::new_offscreen().expect("offscreen context");
+        let dimensions = Size {
+            width: DevicePixels(512),
+            height: DevicePixels(160),
+        };
+        let mask = full_mask(512.0, 160.0);
+        let mut renderer = WgpuRenderer::new_offscreen(&context, dimensions).expect("renderer");
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 256.0, 160.0, 0x1d4ed8, mask));
+        scene.insert_primitive(solid_quad(256.0, 0.0, 256.0, 160.0, 0xe11d48, mask));
+
+        // Lens 0 on the left, separated from Lens 1 on the right by an intervening quad over
+        // Lens 0. Lens 1 does not intersect either Lens 0 or that quad, so it shares group 0.
+        let left_lens = Bounds::new(
+            point(ScaledPixels(24.0), ScaledPixels(24.0)),
+            size(ScaledPixels(120.0), ScaledPixels(96.0)),
+        );
+        scene.insert_primitive(LiquidGlass {
+            bounds: left_lens,
+            body_bounds: left_lens,
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(20.0)),
+            field_radii: Corners::all(ScaledPixels(20.0)),
+            tint_color: [0.1, 0.9, 0.4, 0.65],
+            flags: LiquidGlass::FLAG_TEXTURED | LiquidGlass::FLAG_TINTED,
+            refraction_b: [0.0, 0.0, 0.0, 6.0],
+            ..Default::default()
+        });
+        // Quad drawn inside left_lens forces a batch break before right_lens.
+        scene.insert_primitive(solid_quad(40.0, 40.0, 60.0, 24.0, 0xfacc15, mask));
+
+        let right_lens = Bounds::new(
+            point(ScaledPixels(368.0), ScaledPixels(24.0)),
+            size(ScaledPixels(120.0), ScaledPixels(96.0)),
+        );
+        scene.insert_primitive(LiquidGlass {
+            bounds: right_lens,
+            body_bounds: right_lens,
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(20.0)),
+            field_radii: Corners::all(ScaledPixels(20.0)),
+            flags: LiquidGlass::FLAG_TEXTURED,
+            refraction_b: [0.0, 0.0, 0.0, 6.0],
+            ..Default::default()
+        });
+
+        // Lens 2 overlapping left_lens must split into a second snapshot group and see the
+        // yellow quad painted on top of left_lens.
+        let nested_lens = Bounds::new(
+            point(ScaledPixels(44.0), ScaledPixels(32.0)),
+            size(ScaledPixels(72.0), ScaledPixels(52.0)),
+        );
+        scene.insert_primitive(LiquidGlass {
+            bounds: nested_lens,
+            body_bounds: nested_lens,
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(16.0)),
+            field_radii: Corners::all(ScaledPixels(16.0)),
+            flags: LiquidGlass::FLAG_TEXTURED,
+            ..Default::default()
+        });
+        scene.finish();
+
+        let mut instances = Vec::new();
+        let mut groups = Vec::new();
+        scene.plan_liquid_glass_batches(512, 160, &mut instances, &mut groups);
+        assert_eq!(groups.len(), 2);
+
+        let mut pixels = vec![0u8; 512 * 160 * 4];
+        renderer
+            .render_to_pixels(&scene, dimensions, &mut pixels)
+            .expect("grouped + overlapping glass render should succeed");
+
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 512 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        // The right lens sits purely over #e11d48 and must keep that red hue (not blue/yellow).
+        let right_px = px_at(&pixels, 428, 72);
+        assert!(
+            right_px[0] > 180 && right_px[2] < 100,
+            "right lens sampled wrong backdrop: {right_px:?}"
+        );
+        // The nested lens sits directly over the yellow quad (#facc15) painted after group 0.
+        let nested_px = px_at(&pixels, 70, 52);
+        assert!(
+            nested_px[0] > 180 && nested_px[1] > 150 && nested_px[2] < 100,
+            "nested overlapping lens failed to trigger second snapshot: {nested_px:?}"
+        );
     }
 }

@@ -211,7 +211,24 @@ impl Scene {
         viewport_height: u32,
         instances: &mut Vec<LiquidGlass>,
     ) {
+        let mut groups = Vec::new();
+        self.plan_liquid_glass_batches(viewport_width, viewport_height, instances, &mut groups);
+    }
+
+    /// Groups consecutive/non-overlapping [`PrimitiveBatch::LiquidGlass`] batches into shared
+    /// backdrop snapshots and computes each group's minimal mip chain depth.
+    ///
+    /// Any glass batch whose `backdrop_sample_bounds` does not intersect primitives painted
+    /// after the current snapshot reuses that snapshot without breaking the main render pass.
+    pub fn plan_liquid_glass_batches(
+        &self,
+        viewport_width: u32,
+        viewport_height: u32,
+        instances: &mut Vec<LiquidGlass>,
+        groups: &mut Vec<LiquidGlassBackdropGroup>,
+    ) {
         instances.clear();
+        groups.clear();
         instances.extend_from_slice(&self.liquid_glass);
         if instances.is_empty() {
             return;
@@ -223,16 +240,113 @@ impl Scene {
                 ScaledPixels(viewport_height as f32),
             ),
         );
+
+        let mut dirty_rects: Vec<Bounds<ScaledPixels>> = Vec::new();
+        let mut group_regions: Vec<Bounds<ScaledPixels>> = Vec::new();
+        let mut assignments: Vec<(Range<usize>, usize)> = Vec::new();
+
+        let clipped_union = |iter: &mut dyn Iterator<Item = Bounds<ScaledPixels>>| {
+            iter.reduce(|a, b| a.union(&b))
+        };
+
         for batch in self.batches() {
-            let PrimitiveBatch::LiquidGlass(range) = batch else {
-                continue;
-            };
-            let region = instances[range.clone()]
-                .iter()
-                .map(LiquidGlass::backdrop_sample_bounds)
-                .reduce(|a, b| a.union(&b))
-                .unwrap_or_default()
-                .intersect(&viewport);
+            match batch {
+                PrimitiveBatch::LiquidGlass(range) => {
+                    let batch_sample_bounds = instances[range.clone()]
+                        .iter()
+                        .map(LiquidGlass::backdrop_sample_bounds)
+                        .reduce(|a, b| a.union(&b))
+                        .unwrap_or_default()
+                        .intersect(&viewport);
+                    let batch_mips = instances[range.clone()]
+                        .iter()
+                        .map(LiquidGlass::max_needed_mip_levels)
+                        .max()
+                        .unwrap_or(1);
+
+                    let reuse_idx = groups.len().checked_sub(1).filter(|_| {
+                        !dirty_rects
+                            .iter()
+                            .any(|dirty| dirty.intersects(&batch_sample_bounds))
+                    });
+
+                    let group_idx = if let Some(idx) = reuse_idx {
+                        group_regions[idx] = group_regions[idx].union(&batch_sample_bounds);
+                        groups[idx].mip_count = groups[idx].mip_count.max(batch_mips);
+                        idx
+                    } else {
+                        let idx = groups.len();
+                        groups.push(LiquidGlassBackdropGroup {
+                            first_instance: range.start as u32,
+                            rect: [0.0; 4],
+                            mip_count: batch_mips,
+                        });
+                        group_regions.push(batch_sample_bounds);
+                        dirty_rects.clear();
+                        idx
+                    };
+
+                    assignments.push((range.clone(), group_idx));
+                    for glass in &instances[range] {
+                        let clipped = glass.bounds.intersect(&glass.content_mask.bounds);
+                        if !clipped.is_empty() {
+                            dirty_rects.push(clipped);
+                        }
+                    }
+                }
+                other if !groups.is_empty() => {
+                    let union = match other {
+                        PrimitiveBatch::Shadows(r) => clipped_union(
+                            &mut self.shadows[r]
+                                .iter()
+                                .map(|p| p.bounds.intersect(&p.content_mask.bounds)),
+                        ),
+                        PrimitiveBatch::Quads(r) => clipped_union(
+                            &mut self.quads[r]
+                                .iter()
+                                .map(|p| p.bounds.intersect(&p.content_mask.bounds)),
+                        ),
+                        PrimitiveBatch::Paths(r) => clipped_union(
+                            &mut self.paths[r]
+                                .iter()
+                                .map(|p| p.bounds.intersect(&p.content_mask.bounds)),
+                        ),
+                        PrimitiveBatch::Underlines(r) => clipped_union(
+                            &mut self.underlines[r]
+                                .iter()
+                                .map(|p| p.bounds.intersect(&p.content_mask.bounds)),
+                        ),
+                        PrimitiveBatch::MonochromeSprites { range: r, .. } => clipped_union(
+                            &mut self.monochrome_sprites[r]
+                                .iter()
+                                .map(|p| p.bounds.intersect(&p.content_mask.bounds)),
+                        ),
+                        PrimitiveBatch::SubpixelSprites { range: r, .. } => clipped_union(
+                            &mut self.subpixel_sprites[r]
+                                .iter()
+                                .map(|p| p.bounds.intersect(&p.content_mask.bounds)),
+                        ),
+                        PrimitiveBatch::PolychromeSprites { range: r, .. } => clipped_union(
+                            &mut self.polychrome_sprites[r]
+                                .iter()
+                                .map(|p| p.bounds.intersect(&p.content_mask.bounds)),
+                        ),
+                        PrimitiveBatch::Surfaces(r) => clipped_union(
+                            &mut self.surfaces[r]
+                                .iter()
+                                .map(|p| p.bounds.intersect(&p.content_mask.bounds)),
+                        ),
+                        PrimitiveBatch::LiquidGlass(_) => None,
+                    };
+                    if let Some(rect) = union.filter(|b| !b.is_empty()) {
+                        dirty_rects.push(rect);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (group, region) in groups.iter_mut().zip(group_regions.iter()) {
             let x0 = region.origin.x.0.floor().max(0.0);
             let y0 = region.origin.y.0.floor().max(0.0);
             // Rounding in origin + size can land just past the viewport edge.
@@ -242,7 +356,11 @@ impl Scene {
             let y1 = (region.origin.y.0 + region.size.height.0)
                 .ceil()
                 .min(viewport_height as f32);
-            let rect = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
+            group.rect = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
+        }
+
+        for (range, group_idx) in assignments {
+            let rect = groups[group_idx].rect;
             for glass in &mut instances[range] {
                 glass.backdrop_rect = rect;
             }
@@ -1227,7 +1345,55 @@ impl Default for LiquidGlass {
     }
 }
 
+/// Snapshot group planned by [`Scene::plan_liquid_glass_batches`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiquidGlassBackdropGroup {
+    /// Instance index of the first `LiquidGlass` batch that triggers this snapshot.
+    pub first_instance: u32,
+    /// `[x, y, width, height]` in device pixels copied into `t_backdrop`.
+    pub rect: [f32; 4],
+    /// Minimum mip levels needed by any instance in this group (`>= 1`).
+    pub mip_count: u32,
+}
+
 impl LiquidGlass {
+    /// Minimum mip levels required by the backdrop sampling in `liquid_glass.wgsl`.
+    pub fn max_needed_mip_levels(&self) -> u32 {
+        let unit = self.metrics[0].max(1e-4);
+        let blur_shift = (unit / 2.27).max(1e-3).log2();
+        let mut max_lod = 0.0_f32;
+        if (self.flags & Self::FLAG_TEXTURED) != 0 {
+            let frost_blur = self.refraction_b[3];
+            if frost_blur > 0.0 {
+                let sigma = frost_blur * 1.0_f32.max(self.refraction_c[1]);
+                max_lod = max_lod.max((sigma * 0.8 * unit).max(1e-4).log2() - 0.5);
+            }
+            max_lod = max_lod.max(self.refraction_b[0].max(self.refraction_b[1]) + blur_shift);
+            if self.bend_mode == Self::BEND_BEZEL
+                && self.bezel_params[0] > 0.0
+                && frost_blur <= 0.0
+            {
+                let spread = (self.bezel_params[1].abs()
+                    * self.refraction_a[3].abs()
+                    * 0.2
+                    * unit
+                    / 3.0)
+                    .max(1.0)
+                    .log2();
+                max_lod = max_lod.max(spread);
+            }
+        }
+        if (self.flags & Self::FLAG_MIRROR_ENABLED) != 0
+            && (self.mirror_params[0] + self.mirror_params[1]) > 0.0
+        {
+            max_lod = max_lod.max((self.mirror_params[3] * unit).max(1.0).log2());
+        }
+        if !max_lod.is_finite() {
+            return u32::MAX;
+        }
+        (max_lod.max(0.0).ceil() as u32).saturating_add(1).max(1)
+    }
+
     /// Device-pixel bounds of every backdrop texel the shader can sample for this lens.
     ///
     /// Every offset the shader applies is bounded by a parameter: refraction and bezel
@@ -1387,5 +1553,60 @@ mod tests {
         assert_eq!(instances[0].backdrop_rect, [0.0, 0.0, 800.0, 600.0]);
 
         let _ = px(1.0);
+    }
+
+    #[test]
+    fn plan_liquid_glass_batches_merges_independent_groups_and_computes_mips() {
+        let mut scene = Scene::default();
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(1200.0), ScaledPixels(800.0)),
+            ),
+        };
+        let quad = |x: f32, y: f32, w: f32, h: f32| Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds: Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            ),
+            content_mask: mask,
+            background: Background::from(crate::rgb(0x112233)),
+            border_color: crate::transparent_black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        };
+
+        // Background across the viewport.
+        scene.insert_primitive(quad(0.0, 0.0, 1200.0, 800.0));
+        // Lens 0 on the far left, followed by its label quad (which forces a separate batch
+        // for any subsequent glass).
+        scene.insert_primitive(make_glass(20.0, 20.0, 100.0, 40.0));
+        scene.insert_primitive(quad(30.0, 28.0, 80.0, 20.0));
+        // Lens 1 far to the right: does not intersect Lens 0 or its label, so it reuses group 0.
+        scene.insert_primitive(make_glass(900.0, 20.0, 100.0, 40.0));
+        // Lens 2 overlapping Lens 0: must split into a second snapshot group.
+        scene.insert_primitive(make_glass(40.0, 25.0, 140.0, 60.0));
+        scene.finish();
+
+        let mut instances = Vec::new();
+        let mut groups = Vec::new();
+        scene.plan_liquid_glass_batches(1200, 800, &mut instances, &mut groups);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].first_instance, 0);
+        assert_eq!(groups[1].first_instance, 2);
+        assert_eq!(instances[0].backdrop_rect, groups[0].rect);
+        assert_eq!(instances[1].backdrop_rect, groups[0].rect);
+        assert_eq!(instances[2].backdrop_rect, groups[1].rect);
+
+        // Minimal mip calculation scales with blur/mirror and drops to 1 when disabled.
+        let mut minimal = make_glass(0.0, 0.0, 100.0, 40.0);
+        minimal.flags = 0;
+        assert_eq!(minimal.max_needed_mip_levels(), 1);
+
+        let mut frosted = make_glass(0.0, 0.0, 100.0, 40.0);
+        frosted.refraction_b[3] = 24.0;
+        assert!(frosted.max_needed_mip_levels() >= 5);
     }
 }
