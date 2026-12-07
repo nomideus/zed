@@ -488,6 +488,16 @@ impl X11Client {
         handle
             .insert_source(XDPEventSource::new(&common.background_executor), {
                 move |event, _, client| match event {
+                    XDPEvent::ReduceMotion(reduce) => {
+                        let callback = client
+                            .with_common(|common| common.callbacks.reduce_motion_changed.take());
+                        if let Some(mut callback) = callback {
+                            callback(reduce);
+                            client.with_common(|common| {
+                                common.callbacks.reduce_motion_changed = Some(callback)
+                            });
+                        }
+                    }
                     XDPEvent::WindowAppearance(appearance) => {
                         client.with_common(|common| common.appearance = appearance);
                         for window in client.0.borrow_mut().windows.values_mut() {

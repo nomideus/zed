@@ -3187,6 +3187,123 @@ mod tests {
     }
 
     #[test]
+    fn liquid_glass_clip_preserves_sampling_and_cuts_shadows_at_fractional_dpi() {
+        let context = WgpuContext::new_offscreen().expect("offscreen context");
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let width = (384.0 * scale) as u32;
+            let height = (256.0 * scale) as u32;
+            let size_px = size(DevicePixels(width as i32), DevicePixels(height as i32));
+            let mut renderer = WgpuRenderer::new_offscreen(&context, size_px).expect("renderer");
+            let mask = full_mask(width as f32, height as f32);
+            let clip = ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(104.0 * scale), ScaledPixels(88.0 * scale)),
+                    size(ScaledPixels(152.0 * scale), ScaledPixels(72.0 * scale)),
+                ),
+            };
+            let body = Bounds::new(
+                point(ScaledPixels(72.25 * scale), ScaledPixels(64.75 * scale)),
+                size(ScaledPixels(184.5 * scale), ScaledPixels(72.0 * scale)),
+            );
+            let unit = 72.0 / 120.0 * scale;
+            let mut outputs = Vec::new();
+            // Baseline, full glass, clipped glass, clipped glass with a full-frame backdrop.
+            for mode in 0..4 {
+                let mut scene = Scene::default();
+                for col in 0..48 {
+                    scene.insert_primitive(solid_quad(
+                        col as f32 * 8.0 * scale,
+                        0.0,
+                        8.0 * scale,
+                        height as f32,
+                        if col % 2 == 0 { 0xe9c46a } else { 0x264653 },
+                        mask,
+                    ));
+                }
+                if mode != 0 {
+                    scene.insert_primitive(LiquidGlass {
+                        bounds: body.dilate(ScaledPixels(48.0 * scale)),
+                        body_bounds: body,
+                        content_mask: if mode == 1 { mask } else { clip },
+                        corner_radii: Corners::all(ScaledPixels(24.0 * scale)),
+                        field_radii: Corners::all(ScaledPixels(24.0 * scale)),
+                        metrics: [unit, 1.0 / unit, scale / unit, 62.0],
+                        refraction_a: [21.7, 37.0, -0.5, 0.12],
+                        refraction_b: [0.35, 2.2, 0.7, 10.0],
+                        bezel_params: [
+                            0.0,
+                            if mode == 3 { width as f32 / unit } else { 0.0 },
+                            1.0,
+                            0.0,
+                        ],
+                        shadow_params: [0.3, 24.0, 22.0, 0.0],
+                        flags: LiquidGlass::FLAG_TEXTURED,
+                        ..Default::default()
+                    });
+                }
+                scene.finish();
+                let mut pixels = vec![0; (width * height * 4) as usize];
+                renderer
+                    .render_to_pixels(&scene, size_px, &mut pixels)
+                    .expect("pixels");
+                if mode == 2
+                    && let Some(path) = std::env::var_os("GPUI_LIQUID_GLASS_DUMP_PNG")
+                {
+                    write_uncompressed_png(
+                        &std::path::Path::new(&path)
+                            .with_file_name(format!("glass-clipped-dpi-{scale}.png")),
+                        width,
+                        height,
+                        &pixels,
+                    );
+                }
+                outputs.push(pixels);
+            }
+            let mut changed_inside = 0;
+            let mut clipped_shadow = 0;
+            for y in 0..height {
+                for x in 0..width {
+                    let offset = ((y * width + x) * 4) as usize;
+                    let pixel = |mode: usize| &outputs[mode][offset..offset + 4];
+                    let inside = x as f32 + 0.5 >= 104.0 * scale
+                        && (x as f32 + 0.5) < 256.0 * scale
+                        && y as f32 + 0.5 >= 88.0 * scale
+                        && (y as f32 + 0.5) < 160.0 * scale;
+                    let expected = if inside { pixel(1) } else { pixel(0) };
+                    assert!(
+                        pixel(2)
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.abs_diff(*b) <= 1),
+                        "clip mismatch scale={scale} at ({x},{y})"
+                    );
+                    assert!(
+                        pixel(2)
+                            .iter()
+                            .zip(pixel(3))
+                            .all(|(a, b)| a.abs_diff(*b) <= 1),
+                        "ROI mismatch scale={scale} at ({x},{y})"
+                    );
+                    if inside && pixel(2) != pixel(0) {
+                        changed_inside += 1;
+                    }
+                    if !inside && y as f32 > 160.0 * scale && pixel(1) != pixel(0) {
+                        clipped_shadow += 1;
+                    }
+                }
+            }
+            assert!(
+                changed_inside > 1000,
+                "glass must actually render at scale={scale}"
+            );
+            assert!(
+                clipped_shadow > 100,
+                "the clip must cut a visible shadow at scale={scale}"
+            );
+        }
+    }
+
+    #[test]
     fn liquid_glass_renders_refraction_and_frost_offscreen() {
         let context =
             WgpuContext::new_offscreen().expect("offscreen WgpuContext should initialize");

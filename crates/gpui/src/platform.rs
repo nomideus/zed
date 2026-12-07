@@ -210,6 +210,9 @@ pub trait Platform: 'static {
     fn on_reopen(&self, callback: Box<dyn FnMut()>);
     fn on_system_wake(&self, callback: Box<dyn FnMut()>);
 
+    /// Reports the initial system reduced-motion preference and subsequent changes.
+    fn on_reduce_motion_changed(&self, _callback: Box<dyn FnMut(bool)>) {}
+
     // Mobile platform methods. On mobile the OS owns the application
     // lifecycle: apps are backgrounded, foregrounded, and killed at the
     // system's discretion, and must react rather than decide.

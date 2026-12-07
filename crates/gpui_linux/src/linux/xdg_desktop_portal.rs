@@ -11,6 +11,7 @@ use gpui::{BackgroundExecutor, WindowAppearance};
 
 pub enum Event {
     WindowAppearance(WindowAppearance),
+    ReduceMotion(bool),
     #[cfg_attr(feature = "x11", allow(dead_code))]
     CursorTheme(String),
     #[cfg_attr(feature = "x11", allow(dead_code))]
@@ -31,6 +32,31 @@ impl XDPEventSource {
         executor
             .spawn(async move {
                 let settings = Settings::new().await?;
+
+                // Subscribe before reading so a change during the initial query is not lost.
+                let motion_changed = settings
+                    .receive_setting_changed_with_args::<u32>(
+                        "org.freedesktop.appearance",
+                        "reduced-motion",
+                    )
+                    .await;
+                if let Ok(preference) = settings
+                    .read::<u32>("org.freedesktop.appearance", "reduced-motion")
+                    .await
+                {
+                    sender.send(Event::ReduceMotion(preference == 1))?;
+                }
+                if let Ok(mut motion_changed) = motion_changed {
+                    let sender = sender.clone();
+                    background
+                        .spawn(async move {
+                            while let Some(preference) = motion_changed.next().await {
+                                sender.send(Event::ReduceMotion(preference? == 1))?;
+                            }
+                            anyhow::Ok(())
+                        })
+                        .detach();
+                }
 
                 if let Ok(initial_appearance) = settings.color_scheme().await {
                     sender.send(Event::WindowAppearance(

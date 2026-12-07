@@ -113,6 +113,7 @@ pub(crate) struct PlatformHandlers {
     pub(crate) validate_app_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     pub(crate) keyboard_layout_change: Option<Box<dyn FnMut()>>,
     pub(crate) system_wake: Option<Box<dyn FnMut()>>,
+    pub(crate) reduce_motion_changed: Option<Box<dyn FnMut(bool)>>,
 }
 
 pub(crate) struct LinuxCommon {
@@ -564,6 +565,11 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
             common.callbacks.system_wake = Some(callback);
             common.start_wake_listener();
         });
+    }
+
+    fn on_reduce_motion_changed(&self, callback: Box<dyn FnMut(bool)>) {
+        self.inner
+            .with_common(|common| common.callbacks.reduce_motion_changed = Some(callback));
     }
 
     fn set_app_identity(&self, _identifier: &str, name: &str) {
