@@ -135,6 +135,7 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
     surfaces_pipeline_state: metal::RenderPipelineState,
     liquid_glass_pipeline_state: metal::RenderPipelineState,
+    glass_backdrop_pipeline_state: metal::RenderPipelineState,
     glass_blit_pipeline_state: metal::RenderPipelineState,
     glass_sampler: metal::SamplerState,
     /// Render target for frames with Liquid Glass when the output texture is
@@ -370,6 +371,14 @@ impl MetalRenderer {
             "fs_liquid_glass",
             pixel_format,
         );
+        let glass_backdrop_pipeline_state = build_opaque_pipeline_state(
+            &device,
+            &glass_library,
+            "glass_backdrop",
+            "vs_glass_backdrop",
+            "fs_glass_backdrop",
+            pixel_format,
+        );
         let glass_blit_pipeline_state = build_opaque_pipeline_state(
             &device,
             &library,
@@ -410,6 +419,7 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             liquid_glass_pipeline_state,
+            glass_backdrop_pipeline_state,
             glass_blit_pipeline_state,
             glass_sampler,
             glass_scene_texture: None,
@@ -805,6 +815,8 @@ impl MetalRenderer {
         output_texture: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
     ) -> Result<metal::CommandBuffer> {
+        let liquid_glass_byte_size = u32::try_from(mem::size_of_val(liquid_glass))
+            .context("liquid glass instance buffer exceeds Metal's 32-bit shader size")?;
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue.new_command_buffer();
         let alpha = if self.opaque { 1. } else { 0. };
@@ -900,7 +912,9 @@ impl MetalRenderer {
                     self.prepare_glass_backdrop(
                         command_buffer,
                         texture,
-                        liquid_glass[range.start].backdrop_rect,
+                        range.start,
+                        liquid_glass_byte_size,
+                        instance_bindings,
                     );
                     command_encoder = new_command_encoder_for_texture(
                         command_buffer,
@@ -910,7 +924,7 @@ impl MetalRenderer {
                     );
                     self.draw_liquid_glass(
                         range,
-                        liquid_glass.len(),
+                        liquid_glass_byte_size,
                         instance_bindings,
                         viewport_size,
                         command_encoder,
@@ -999,47 +1013,53 @@ impl MetalRenderer {
         descriptor.set_mipmap_level_count(mip_count.clamp(1, GLASS_BACKDROP_MAX_MIPS));
         descriptor.set_pixel_format(self.pixel_format);
         descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-        descriptor.set_usage(metal::MTLTextureUsage::ShaderRead);
+        descriptor
+            .set_usage(metal::MTLTextureUsage::ShaderRead | metal::MTLTextureUsage::RenderTarget);
         self.glass_backdrop_texture = Some(self.device.new_texture(&descriptor));
     }
 
-    /// Copies one batch's backdrop region to the backdrop origin and rebuilds its mips.
+    /// Extends the batch's edge pixels over the cache before generating mips.
     fn prepare_glass_backdrop(
         &self,
         command_buffer: &metal::CommandBufferRef,
         scene_texture: &metal::TextureRef,
-        rect: [f32; 4],
+        first: usize,
+        liquid_glass_byte_size: u32,
+        instance_bindings: &InstanceBindings,
     ) {
         let Some(backdrop) = &self.glass_backdrop_texture else {
             return;
         };
-        let x = (rect[0] as u64).min(scene_texture.width());
-        let y = (rect[1] as u64).min(scene_texture.height());
-        let width = (rect[2] as u64)
-            .min(scene_texture.width() - x)
-            .min(backdrop.width());
-        let height = (rect[3] as u64)
-            .min(scene_texture.height() - y)
-            .min(backdrop.height());
-        if width == 0 || height == 0 {
-            return;
-        }
-        let blit = command_buffer.new_blit_command_encoder();
-        blit.copy_from_texture(
-            scene_texture,
-            0,
-            0,
-            metal::MTLOrigin { x, y, z: 0 },
-            metal::MTLSize {
-                width,
-                height,
-                depth: 1,
-            },
+        let encoder = new_command_encoder_for_texture(
+            command_buffer,
             backdrop,
-            0,
-            0,
-            metal::MTLOrigin { x: 0, y: 0, z: 0 },
+            size(
+                DevicePixels(backdrop.width() as i32),
+                DevicePixels(backdrop.height() as i32),
+            ),
+            Some(metal::MTLClearColor::new(0.0, 0.0, 0.0, 0.0)),
         );
+        encoder.set_render_pipeline_state(&self.glass_backdrop_pipeline_state);
+        encoder.set_vertex_buffer(
+            1,
+            Some(&instance_bindings.liquid_glass.buffer),
+            instance_bindings.liquid_glass.offset as u64,
+        );
+        encoder.set_vertex_bytes(
+            2,
+            mem::size_of_val(&liquid_glass_byte_size) as u64,
+            &liquid_glass_byte_size as *const _ as *const _,
+        );
+        encoder.set_fragment_texture(0, Some(scene_texture));
+        encoder.draw_primitives_instanced_base_instance(
+            metal::MTLPrimitiveType::Triangle,
+            0,
+            3,
+            1,
+            first as u64,
+        );
+        encoder.end_encoding();
+        let blit = command_buffer.new_blit_command_encoder();
         if backdrop.mipmap_level_count() > 1 {
             blit.generate_mipmaps(backdrop);
         }
@@ -1049,7 +1069,7 @@ impl MetalRenderer {
     fn draw_liquid_glass(
         &self,
         range: Range<usize>,
-        liquid_glass_count: usize,
+        liquid_glass_byte_size: u32,
         instance_bindings: &InstanceBindings,
         viewport_size: Size<DevicePixels>,
         command_encoder: &metal::RenderCommandEncoderRef,
@@ -1065,7 +1085,7 @@ impl MetalRenderer {
             0,
         ];
         // naga's `_mslBufferSizes`: the byte length of the bound lens array.
-        let buffer_sizes: [u32; 1] = [(liquid_glass_count * mem::size_of::<LiquidGlass>()) as u32];
+        let buffer_sizes = [liquid_glass_byte_size];
         command_encoder.set_render_pipeline_state(&self.liquid_glass_pipeline_state);
         for set_bytes in [
             metal::RenderCommandEncoderRef::set_vertex_bytes,

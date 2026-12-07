@@ -489,8 +489,10 @@ impl X11Client {
             .insert_source(XDPEventSource::new(&common.background_executor), {
                 move |event, _, client| match event {
                     XDPEvent::ReduceMotion(reduce) => {
-                        let callback = client
-                            .with_common(|common| common.callbacks.reduce_motion_changed.take());
+                        let callback = client.with_common(|common| {
+                            common.reduce_motion = reduce;
+                            common.callbacks.reduce_motion_changed.take()
+                        });
                         if let Some(mut callback) = callback {
                             callback(reduce);
                             client.with_common(|common| {

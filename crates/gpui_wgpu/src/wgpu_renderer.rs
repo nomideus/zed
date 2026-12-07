@@ -160,6 +160,7 @@ struct WgpuPipelines {
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     liquid_glass: Option<wgpu::RenderPipeline>,
+    glass_backdrop: Option<wgpu::RenderPipeline>,
     glass_blit: wgpu::RenderPipeline,
 }
 
@@ -1181,12 +1182,12 @@ impl WgpuRenderer {
             &shader_module,
         );
 
-        let liquid_glass = if !uses_webgl_instance_data {
+        let (liquid_glass, glass_backdrop) = if !uses_webgl_instance_data {
             let glass_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpui_liquid_glass_shader"),
                 source: wgpu::ShaderSource::Wgsl(LIQUID_GLASS_SHADERS.into()),
             });
-            Some(create_pipeline(
+            let liquid_glass = create_pipeline(
                 "liquid_glass",
                 "vs_liquid_glass",
                 "fs_liquid_glass",
@@ -1201,9 +1202,26 @@ impl WgpuRenderer {
                 })],
                 1,
                 &glass_module,
-            ))
+            );
+            let backdrop = create_pipeline(
+                "glass_backdrop",
+                "vs_glass_backdrop",
+                "fs_glass_backdrop",
+                &layouts.globals,
+                &layouts.instances,
+                Some(&layouts.texture),
+                wgpu::PrimitiveTopology::TriangleList,
+                &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                1,
+                &glass_module,
+            );
+            (Some(liquid_glass), Some(backdrop))
         } else {
-            None
+            (None, None)
         };
 
         let glass_blit = {
@@ -1266,6 +1284,7 @@ impl WgpuRenderer {
             poly_sprites,
             surfaces,
             liquid_glass,
+            glass_backdrop,
             glass_blit,
         }
     }
@@ -2061,7 +2080,8 @@ impl WgpuRenderer {
                         drop(pass);
                         self.prepare_glass_backdrop(
                             &mut encoder,
-                            liquid_glass[range.start].backdrop_rect,
+                            &instance_bindings.liquid_glass,
+                            range.start as u32,
                         );
 
                         pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2120,9 +2140,13 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    /// Copies one batch's backdrop region to the backdrop origin and downsamples only
-    /// that corner of each mip.
-    fn prepare_glass_backdrop(&self, encoder: &mut wgpu::CommandEncoder, rect: [f32; 4]) {
+    /// Copies a batch region with edge extension, then rebuilds the mip chain.
+    fn prepare_glass_backdrop(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        instances: &InstanceBinding,
+        first: u32,
+    ) {
         let resources = self.resources();
         let Some(glass) = resources.glass_resources.as_ref() else {
             return;
@@ -2130,37 +2154,32 @@ impl WgpuRenderer {
         let Some(backdrop) = glass.backdrop.as_ref() else {
             return;
         };
-        let x = (rect[0] as u32).min(glass.width);
-        let y = (rect[1] as u32).min(glass.height);
-        let width = (rect[2] as u32).min(glass.width - x).min(backdrop.width);
-        let height = (rect[3] as u32).min(glass.height - y).min(backdrop.height);
-        if width == 0 || height == 0 {
+        let Some(pipeline) = resources.pipelines.glass_backdrop.as_ref() else {
             return;
+        };
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("glass_backdrop_extend"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &backdrop.mip_views[0],
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+            pass.set_bind_group(1, &instances.bind_group, &[]);
+            pass.set_bind_group(2, &glass.scene_blit_bind_group, &[]);
+            let first = instances.first_instance + first;
+            pass.draw(0..3, first..first + 1);
         }
 
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &glass.scene_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &backdrop.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
         for mip in 1..backdrop.mip_count as usize {
-            let mip_width = (backdrop.width >> mip).max(1);
-            let mip_height = (backdrop.height >> mip).max(1);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("glass_backdrop_downsample"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2175,12 +2194,6 @@ impl WgpuRenderer {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_scissor_rect(
-                0,
-                0,
-                width.div_ceil(1 << mip).clamp(1, mip_width),
-                height.div_ceil(1 << mip).clamp(1, mip_height),
-            );
             pass.set_pipeline(&resources.pipelines.glass_blit);
             pass.set_bind_group(0, &backdrop.mip_source_bind_groups[mip - 1], &[]);
             pass.draw(0..3, 0..1);
@@ -3098,6 +3111,82 @@ mod tests {
             std::fs::create_dir_all(parent).ok();
         }
         std::fs::write(path, png).expect("write verification PNG");
+    }
+
+    #[test]
+    fn liquid_glass_frost_does_not_sample_previous_batch_or_transparent_padding() {
+        let context = WgpuContext::new_offscreen().expect("offscreen context");
+        // Odd viewport dimensions exercise mip chains that do not halve exactly.
+        let dimensions = Size {
+            width: DevicePixels(513),
+            height: DevicePixels(257),
+        };
+        let mask = full_mask(513.0, 257.0);
+        let mut renderer = WgpuRenderer::new_offscreen(&context, dimensions).expect("renderer");
+        for (index, (x, y, width, height, color)) in [
+            (0.0, 0.0, 513.0, 257.0, 0xff00ff),
+            (473.0, 217.0, 40.0, 40.0, 0x24718f),
+            (510.0, 254.0, 3.0, 3.0, 0x24718f),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut scene = Scene::default();
+            if index > 0 {
+                // Force a larger, earlier batch in the same frame as well as reuse
+                // between frames. The next backdrop must use the later instance's rect.
+                scene.insert_primitive(solid_quad(0.0, 0.0, 513.0, 257.0, 0xff00ff, mask));
+                scene.insert_primitive(LiquidGlass {
+                    bounds: mask.bounds,
+                    body_bounds: mask.bounds,
+                    content_mask: mask,
+                    ..Default::default()
+                });
+            }
+            scene.insert_primitive(solid_quad(0.0, 0.0, 513.0, 257.0, color, mask));
+            if index > 0 {
+                scene.insert_primitive(solid_quad(0.0, 0.0, 256.0, 257.0, 0xff00ff, mask));
+            }
+            let body = Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(width), ScaledPixels(height)),
+            );
+            scene.insert_primitive(LiquidGlass {
+                bounds: body,
+                body_bounds: body,
+                content_mask: mask,
+                flags: LiquidGlass::FLAG_TEXTURED,
+                refraction_a: [0.0; 4],
+                refraction_b: [0.0, 0.0, 0.0, 16.0],
+                lighting_a: [0.0; 4],
+                lighting_b: [0.0; 4],
+                shadow_params: [0.0; 4],
+                ..Default::default()
+            });
+            scene.finish();
+            let mut pixels = vec![0; 513 * 257 * 4];
+            renderer
+                .render_to_pixels(&scene, dimensions, &mut pixels)
+                .expect("glass pixels");
+            if let Some(path) = std::env::var_os("GPUI_LIQUID_GLASS_DUMP_PNG") {
+                let path =
+                    std::path::Path::new(&path).with_file_name(format!("glass-cache-{index}.png"));
+                write_uncompressed_png(&path, 513, 257, &pixels);
+            }
+            if index > 0 {
+                // A uniform backdrop stays uniform through refraction and blur.
+                let expected = [0x24u8, 0x71, 0x8f, 255];
+                for row in y as usize..257 {
+                    for col in x as usize..513 {
+                        let pixel = &pixels[(row * 513 + col) * 4..][..4];
+                        assert!(
+                            pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                            "stale/transparent mip at ({col},{row}), frame {index}: {pixel:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

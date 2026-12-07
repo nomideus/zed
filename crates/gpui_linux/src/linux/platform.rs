@@ -122,6 +122,7 @@ pub(crate) struct LinuxCommon {
     pub(crate) text_system: Arc<dyn PlatformTextSystem>,
     pub(crate) appearance: WindowAppearance,
     pub(crate) auto_hide_scrollbars: bool,
+    pub(crate) reduce_motion: bool,
     pub(crate) button_layout: WindowButtonLayout,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
@@ -164,6 +165,7 @@ impl LinuxCommon {
             text_system,
             appearance: WindowAppearance::Light,
             auto_hide_scrollbars: false,
+            reduce_motion: false,
             button_layout: WindowButtonLayout::linux_default(),
             callbacks,
             signal,
@@ -567,7 +569,12 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         });
     }
 
-    fn on_reduce_motion_changed(&self, callback: Box<dyn FnMut(bool)>) {
+    fn on_reduce_motion_changed(&self, mut callback: Box<dyn FnMut(bool)>) {
+        // The portal may have delivered its initial value before App registered.
+        // Call outside with_common: refreshing windows can borrow the client again.
+        if self.inner.with_common(|common| common.reduce_motion) {
+            callback(true);
+        }
         self.inner
             .with_common(|common| common.callbacks.reduce_motion_changed = Some(callback));
     }
@@ -1268,6 +1275,24 @@ pub(super) fn compositor_gpu_hint_from_dev_t(dev: u64) -> Option<gpui_wgpu::Comp
 mod tests {
     use super::*;
     use gpui::{Point, px};
+
+    #[test]
+    fn reduced_motion_is_delivered_to_late_subscribers_without_borrowing_client() {
+        let client = crate::linux::headless::HeadlessClient::new();
+        let platform = LinuxPlatform {
+            inner: client.clone(),
+        };
+        client.with_common(|common| common.reduce_motion = true);
+        let received = Rc::new(std::cell::Cell::new(false));
+        platform.on_reduce_motion_changed(Box::new({
+            let received = received.clone();
+            move |reduce| {
+                assert!(client.with_common(|common| common.reduce_motion));
+                received.set(reduce);
+            }
+        }));
+        assert!(received.get(), "initial portal preference must not be lost");
+    }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]

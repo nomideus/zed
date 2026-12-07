@@ -855,12 +855,11 @@ impl WaylandClient {
                 move |event, _, client| match event {
                     XDPEvent::ReduceMotion(reduce) => {
                         if let Some(client) = client.0.upgrade() {
-                            let callback = client
-                                .borrow_mut()
-                                .common
-                                .callbacks
-                                .reduce_motion_changed
-                                .take();
+                            let callback = {
+                                let mut client = client.borrow_mut();
+                                client.common.reduce_motion = reduce;
+                                client.common.callbacks.reduce_motion_changed.take()
+                            };
                             if let Some(mut callback) = callback {
                                 callback(reduce);
                                 client.borrow_mut().common.callbacks.reduce_motion_changed =

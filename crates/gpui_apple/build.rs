@@ -147,10 +147,15 @@ mod macos_build {
         };
         let options = msl::Options {
             lang_version: (2, 1),
-            per_entry_point_map: ["vs_liquid_glass", "fs_liquid_glass"]
-                .into_iter()
-                .map(|name| (name.to_string(), entry_point_resources.clone()))
-                .collect(),
+            per_entry_point_map: [
+                "vs_liquid_glass",
+                "fs_liquid_glass",
+                "vs_glass_backdrop",
+                "fs_glass_backdrop",
+            ]
+            .into_iter()
+            .map(|name| (name.to_string(), entry_point_resources.clone()))
+            .collect(),
             fake_missing_bindings: false,
             force_loop_bounding: false,
             ..Default::default()

@@ -51,7 +51,14 @@ impl XDPEventSource {
                     background
                         .spawn(async move {
                             while let Some(preference) = motion_changed.next().await {
-                                sender.send(Event::ReduceMotion(preference? == 1))?;
+                                match preference {
+                                    Ok(preference) => {
+                                        sender.send(Event::ReduceMotion(preference == 1))?
+                                    }
+                                    Err(error) => {
+                                        log::warn!("invalid reduced-motion preference: {error}")
+                                    }
+                                }
                             }
                             anyhow::Ok(())
                         })

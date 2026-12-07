@@ -81,9 +81,6 @@ struct LiquidGlass {
 @group(2) @binding(0) var t_backdrop: texture_2d<f32>;
 @group(2) @binding(1) var s_backdrop: sampler;
 
-// The frame region copied to t_backdrop's origin, set once per fragment.
-var<private> backdrop_rect: vec4<f32>;
-
 const FLAG_TEXTURED: u32 = 1u;
 const FLAG_SHADOW_FLUSH: u32 = 2u;
 const FLAG_CURSOR_LIGHT: u32 = 4u;
@@ -102,6 +99,32 @@ struct GlassVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) glass_id: u32,
     @location(1) clip_distances: vec4<f32>,
+}
+
+struct BackdropVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) rect: vec4<f32>,
+}
+
+@vertex
+fn vs_glass_backdrop(
+    @builtin(vertex_index) vertex_id: u32,
+    @builtin(instance_index) instance_id: u32,
+) -> BackdropVarying {
+    let x = f32((vertex_id << 1u) & 2u);
+    let y = f32(vertex_id & 2u);
+    var out: BackdropVarying;
+    out.position = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.rect = b_liquid_glass[instance_id].backdrop_rect;
+    return out;
+}
+
+@fragment
+fn fs_glass_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
+    // Extend the last row/column across the cached allocation before mip generation.
+    // A smaller batch must never blur stale pixels from the preceding batch.
+    let pixel = input.rect.xy + clamp(input.position.xy, vec2<f32>(0.5), max(input.rect.zw - 0.5, vec2<f32>(0.5)));
+    return textureLoad(t_backdrop, vec2<i32>(pixel), 0);
 }
 
 fn to_device_position(px_pos: vec2<f32>) -> vec4<f32> {
@@ -206,9 +229,12 @@ fn bevel_height(
     return sqrt(max(1.0 - (1.0 - t) * (1.0 - t), 0.0));
 }
 
-fn to_uv_local(local_design: vec2<f32>, body_center_px: vec2<f32>, unit: f32) -> vec2<f32> {
-    let px = body_center_px + local_design * unit - backdrop_rect.xy;
-    let texel = clamp(px, vec2<f32>(0.5), max(backdrop_rect.zw - vec2<f32>(0.5), vec2<f32>(0.5)));
+fn to_uv_local(local_design: vec2<f32>, body_center_px: vec2<f32>, unit: f32, rect: vec4<f32>, lod: f32) -> vec2<f32> {
+    let px = body_center_px + local_design * unit - rect.xy;
+    // Fractional LOD samples both adjacent levels. Tiny regions collapse to their center.
+    let level = min(ceil(max(lod, 0.0)), f32(textureNumLevels(t_backdrop) - 1u));
+    let pad = min(vec2<f32>(0.5 * exp2(level)), rect.zw * 0.5);
+    let texel = clamp(px, pad, rect.zw - pad);
     return texel / vec2<f32>(textureDimensions(t_backdrop, 0));
 }
 
@@ -223,9 +249,10 @@ fn sample_around(
     body_center_px: vec2<f32>,
     unit: f32,
     surface: vec3<f32>,
+    rect: vec4<f32>,
 ) -> vec3<f32> {
-    let uv = to_uv_local(local_design, body_center_px, unit);
     let lod = log2(max(spread * unit, 1.0));
+    let uv = to_uv_local(local_design, body_center_px, unit, rect, lod);
     return sample_backdrop(uv, lod, surface);
 }
 
@@ -237,10 +264,11 @@ fn sample_bent(
     body_center_px: vec2<f32>,
     unit: f32,
     surface: vec3<f32>,
+    rect: vec4<f32>,
 ) -> vec3<f32> {
-    let r = sample_backdrop(to_uv_local(local_design + bend * (1.0 + split), body_center_px, unit), lod, surface).r;
-    let g = sample_backdrop(to_uv_local(local_design + bend, body_center_px, unit), lod, surface).g;
-    let b = sample_backdrop(to_uv_local(local_design + bend * (1.0 - split), body_center_px, unit), lod, surface).b;
+    let r = sample_backdrop(to_uv_local(local_design + bend * (1.0 + split), body_center_px, unit, rect, lod), lod, surface).r;
+    let g = sample_backdrop(to_uv_local(local_design + bend, body_center_px, unit, rect, lod), lod, surface).g;
+    let b = sample_backdrop(to_uv_local(local_design + bend * (1.0 - split), body_center_px, unit, rect, lod), lod, surface).b;
     return vec3<f32>(r, g, b);
 }
 
@@ -250,6 +278,7 @@ fn sample_frosted(
     body_center_px: vec2<f32>,
     unit: f32,
     surface: vec3<f32>,
+    rect: vec4<f32>,
 ) -> vec3<f32> {
     let lod = max(log2(max(sigma * 0.8 * unit, 1e-4)) - 0.5, 0.0);
     var sum = vec3<f32>(0.0);
@@ -259,7 +288,7 @@ fn sample_frosted(
         let r = sqrt(f / 32.0) * 2.5 * sigma;
         let a = f * GOLDEN_ANGLE;
         let w = exp(-0.5 * r * r / max(sigma * sigma, 1e-4));
-        let uv = to_uv_local(local_design + r * vec2<f32>(cos(a), sin(a)), body_center_px, unit);
+        let uv = to_uv_local(local_design + r * vec2<f32>(cos(a), sin(a)), body_center_px, unit, rect, lod);
         sum += sample_backdrop(uv, lod, surface) * w;
         total += w;
     }
@@ -302,7 +331,7 @@ fn sample_frosted_radial(
         let t = q + r * vec2<f32>(cos(a), sin(a));
         let dt = glass_shape(t, half_size, corners, glass);
         let w = exp(-0.5 * r * r / max(sigma * sigma, 1e-4)) * step(dt, 0.0);
-        let tap_uv = to_uv_local(t + radial_bend(t, dt, half_size, edge_band, bend_curve, css_px, radial), body_center_px, unit);
+        let tap_uv = to_uv_local(t + radial_bend(t, dt, half_size, edge_band, bend_curve, css_px, radial), body_center_px, unit, glass.backdrop_rect, lod);
         sum += sample_backdrop(tap_uv, lod, surface) * w;
         total += w;
     }
@@ -310,7 +339,7 @@ fn sample_frosted_radial(
         return sum / total;
     }
     return sample_backdrop(
-        to_uv_local(q + radial_bend(q, dq, half_size, edge_band, bend_curve, css_px, radial), body_center_px, unit),
+        to_uv_local(q + radial_bend(q, dq, half_size, edge_band, bend_curve, css_px, radial), body_center_px, unit, glass.backdrop_rect, lod),
         lod,
         surface,
     );
@@ -319,7 +348,7 @@ fn sample_frosted_radial(
 @fragment
 fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let glass = b_liquid_glass[input.glass_id];
-    backdrop_rect = glass.backdrop_rect;
+    let rect = glass.backdrop_rect;
     let unit = max(glass.metrics.x, 1e-4);
     let css_px = glass.metrics.z;
     let body_center_px = glass.body_bounds.origin + glass.body_bounds.size * 0.5;
@@ -449,29 +478,29 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         if (frost_blur > 0.0) {
             if (split_active) {
                 glass_rgb = vec3<f32>(
-                    sample_frosted(base + spread * 0.7778, frost_blur, body_center_px, unit, surface).r,
-                    sample_frosted(base, frost_blur, body_center_px, unit, surface).g,
-                    sample_frosted(base - spread * 0.7778, frost_blur, body_center_px, unit, surface).b,
+                    sample_frosted(base + spread * 0.7778, frost_blur, body_center_px, unit, surface, rect).r,
+                    sample_frosted(base, frost_blur, body_center_px, unit, surface, rect).g,
+                    sample_frosted(base - spread * 0.7778, frost_blur, body_center_px, unit, surface, rect).b,
                 );
             } else {
-                glass_rgb = sample_frosted(base, frost_blur, body_center_px, unit, surface);
+                glass_rgb = sample_frosted(base, frost_blur, body_center_px, unit, surface, rect);
             }
         } else if (split_active) {
             let wide = max(log2(max(length(spread) * unit / 3.0, 1.0)), 0.0);
-            let a = sample_backdrop(to_uv_local(base + spread, body_center_px, unit), wide, surface);
-            let b = sample_backdrop(to_uv_local(base + spread * 0.6667, body_center_px, unit), wide, surface);
-            let c = sample_backdrop(to_uv_local(base + spread * 0.3333, body_center_px, unit), wide, surface);
-            let d = sample_backdrop(to_uv_local(base, body_center_px, unit), wide, surface);
-            let f = sample_backdrop(to_uv_local(base - spread * 0.3333, body_center_px, unit), wide, surface);
-            let g = sample_backdrop(to_uv_local(base - spread * 0.6667, body_center_px, unit), wide, surface);
-            let k = sample_backdrop(to_uv_local(base - spread, body_center_px, unit), wide, surface);
+            let a = sample_backdrop(to_uv_local(base + spread, body_center_px, unit, rect, wide), wide, surface);
+            let b = sample_backdrop(to_uv_local(base + spread * 0.6667, body_center_px, unit, rect, wide), wide, surface);
+            let c = sample_backdrop(to_uv_local(base + spread * 0.3333, body_center_px, unit, rect, wide), wide, surface);
+            let d = sample_backdrop(to_uv_local(base, body_center_px, unit, rect, wide), wide, surface);
+            let f = sample_backdrop(to_uv_local(base - spread * 0.3333, body_center_px, unit, rect, wide), wide, surface);
+            let g = sample_backdrop(to_uv_local(base - spread * 0.6667, body_center_px, unit, rect, wide), wide, surface);
+            let k = sample_backdrop(to_uv_local(base - spread, body_center_px, unit, rect, wide), wide, surface);
             glass_rgb = vec3<f32>(
                 (a.r + b.r * 0.6667 + c.r * 0.3333) * 0.5,
                 (b.g * 0.3333 + c.g * 0.6667 + d.g + f.g * 0.6667 + g.g * 0.3333) / 3.0,
                 (f.b * 0.3333 + g.b * 0.6667 + k.b) * 0.5,
             );
         } else {
-            glass_rgb = sample_backdrop(to_uv_local(base, body_center_px, unit), 0.0, surface);
+            glass_rgb = sample_backdrop(to_uv_local(base, body_center_px, unit, rect, 0.0), 0.0, surface);
         }
         if (saturation != 1.0) {
             glass_rgb = max(mix(vec3<f32>(dot(glass_rgb, LUMA)), glass_rgb, saturation), vec3<f32>(0.0));
@@ -488,14 +517,14 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
             );
             if (frost_mix < 1.0) {
                 let b = radial_bend(local, dist, half_size, edge_band, bend_curve, css_px, rad);
-                let sharp = sample_bent(local, b, disp * 0.35, sharp_lod, body_center_px, unit, surface);
+                let sharp = sample_bent(local, b, disp * 0.35, sharp_lod, body_center_px, unit, surface, rect);
                 glass_rgb = mix(sharp, frost, frost_mix);
             } else {
                 glass_rgb = frost;
             }
         } else {
             let b = radial_bend(local, dist, half_size, edge_band, bend_curve, css_px, rad);
-            glass_rgb = sample_bent(local, b, disp * 0.35, sharp_lod, body_center_px, unit, surface);
+            glass_rgb = sample_bent(local, b, disp * 0.35, sharp_lod, body_center_px, unit, surface, rect);
         }
         if (saturation != 1.0) {
             glass_rgb = max(mix(vec3<f32>(dot(glass_rgb, LUMA)), glass_rgb, saturation), vec3<f32>(0.0));
@@ -516,10 +545,10 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         let lod = max(mix(blur_center, blur_edge, safe_pow(bend_edge, 1.3)) + blur_shift, 0.0);
         if (frost_blur > 0.0) {
             let sigma = frost_blur * mix(1.0, frost_edge, safe_pow(bend_edge, 1.3));
-            let frost = sample_frosted(magnified + bend, sigma, body_center_px, unit, surface);
+            let frost = sample_frosted(magnified + bend, sigma, body_center_px, unit, surface, rect);
             if (frost_mix < 1.0) {
                 glass_rgb = mix(
-                    sample_bent(magnified, bend, split, lod, body_center_px, unit, surface),
+                    sample_bent(magnified, bend, split, lod, body_center_px, unit, surface, rect),
                     frost,
                     frost_mix,
                 );
@@ -527,7 +556,7 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
                 glass_rgb = frost;
             }
         } else {
-            glass_rgb = sample_bent(magnified, bend, split, lod, body_center_px, unit, surface);
+            glass_rgb = sample_bent(magnified, bend, split, lod, body_center_px, unit, surface, rect);
         }
         if (saturation != 1.0) {
             glass_rgb = max(mix(vec3<f32>(dot(glass_rgb, LUMA)), glass_rgb, saturation), vec3<f32>(0.0));
@@ -595,16 +624,16 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
             let ahead = look * (0.4 + 0.3 * f32(i));
             let at = rim_at + dir * ahead;
             seen += (
-                sample_around(at, mirror_reach, body_center_px, unit, surface) * 0.4 +
-                sample_around(at + across, mirror_reach, body_center_px, unit, surface) * 0.3 +
-                sample_around(at - across, mirror_reach, body_center_px, unit, surface) * 0.3
+                sample_around(at, mirror_reach, body_center_px, unit, surface, rect) * 0.4 +
+                sample_around(at + across, mirror_reach, body_center_px, unit, surface, rect) * 0.3 +
+                sample_around(at - across, mirror_reach, body_center_px, unit, surface, rect) * 0.3
             ) * seen_w[i];
             if (mirrors) {
                 let below = rim_at - dir * min(ahead, inside);
                 under += (
-                    sample_around(below, mirror_reach, body_center_px, unit, surface) * 0.4 +
-                    sample_around(below + across, mirror_reach, body_center_px, unit, surface) * 0.3 +
-                    sample_around(below - across, mirror_reach, body_center_px, unit, surface) * 0.3
+                    sample_around(below, mirror_reach, body_center_px, unit, surface, rect) * 0.4 +
+                    sample_around(below + across, mirror_reach, body_center_px, unit, surface, rect) * 0.3 +
+                    sample_around(below - across, mirror_reach, body_center_px, unit, surface, rect) * 0.3
                 ) * seen_w[i];
             }
         }
