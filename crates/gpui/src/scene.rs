@@ -403,8 +403,13 @@ impl Scene {
         }
 
         for (group, region) in groups.iter_mut().zip(group_regions.iter()) {
-            let x0 = region.origin.x.0.floor().max(0.0);
-            let y0 = region.origin.y.0.floor().max(0.0);
+            if region.is_empty() {
+                group.rect = [0.0; 4];
+                continue;
+            }
+            let align = (1u32 << (group.mip_count.clamp(1, 7) - 1)) as f32;
+            let x0 = ((region.origin.x.0.floor().max(0.0) / align).floor() * align).max(0.0);
+            let y0 = ((region.origin.y.0.floor().max(0.0) / align).floor() * align).max(0.0);
             // Rounding in origin + size can land just past the viewport edge.
             let x1 = (region.origin.x.0 + region.size.width.0)
                 .ceil()
@@ -1431,8 +1436,8 @@ impl LiquidGlass {
         if (self.flags & Self::FLAG_TEXTURED) != 0 {
             let frost_blur = self.refraction_b[3];
             if frost_blur > 0.0 {
-                let sigma = frost_blur * 1.0_f32.max(self.refraction_c[1]);
-                max_lod = max_lod.max((sigma * 0.8 * unit).max(1e-4).log2() - 0.5);
+                let sigma_px = frost_blur * 1.0_f32.max(self.refraction_c[1]) * unit;
+                max_lod = max_lod.max(0.5 * (1.0 + sigma_px * sigma_px / 1.21918).log2());
             }
             max_lod = max_lod.max(self.refraction_b[0].max(self.refraction_b[1]) + blur_shift);
             if self.bend_mode == Self::BEND_BEZEL && self.bezel_params[0] > 0.0 && frost_blur <= 0.0

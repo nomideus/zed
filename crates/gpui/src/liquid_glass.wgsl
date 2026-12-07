@@ -93,7 +93,6 @@ const BEND_RADIAL: u32 = 1u;
 const BEND_BEZEL: u32 = 2u;
 
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
-const GOLDEN_ANGLE: f32 = 2.39996323;
 
 struct GlassVarying {
     @builtin(position) position: vec4<f32>,
@@ -269,33 +268,19 @@ fn sample_bent(
     surface: vec3<f32>,
     rect: vec4<f32>,
 ) -> vec3<f32> {
+    if (abs(split) <= 1e-4 || dot(bend, bend) * unit * unit < 0.04) {
+        return sample_backdrop(to_uv_local(local_design + bend, body_center_px, unit, rect, lod), lod, surface);
+    }
     let r = sample_backdrop(to_uv_local(local_design + bend * (1.0 + split), body_center_px, unit, rect, lod), lod, surface).r;
     let g = sample_backdrop(to_uv_local(local_design + bend, body_center_px, unit, rect, lod), lod, surface).g;
     let b = sample_backdrop(to_uv_local(local_design + bend * (1.0 - split), body_center_px, unit, rect, lod), lod, surface).b;
     return vec3<f32>(r, g, b);
 }
 
-fn sample_frosted(
-    local_design: vec2<f32>,
-    sigma: f32,
-    body_center_px: vec2<f32>,
-    unit: f32,
-    surface: vec3<f32>,
-    rect: vec4<f32>,
-) -> vec3<f32> {
-    let lod = max(log2(max(sigma * 0.8 * unit, 1e-4)) - 0.5, 0.0);
-    var sum = vec3<f32>(0.0);
-    var total = 0.0;
-    for (var i: i32 = 0; i < 32; i = i + 1) {
-        let f = f32(i) + 0.5;
-        let r = sqrt(f / 32.0) * 2.5 * sigma;
-        let a = f * GOLDEN_ANGLE;
-        let w = exp(-0.5 * r * r / max(sigma * sigma, 1e-4));
-        let uv = to_uv_local(local_design + r * vec2<f32>(cos(a), sin(a)), body_center_px, unit, rect, lod);
-        sum += sample_backdrop(uv, lod, surface) * w;
-        total += w;
-    }
-    return sum / max(total, 1e-4);
+fn frost_lod(sigma: f32, unit: f32) -> f32 {
+    let sigma_px = max(sigma * unit, 0.0);
+    // Matches the separable Gaussian mip pyramid variance: sigma_k^2 = 1.21918 * (4^k - 1).
+    return 0.5 * log2(1.0 + sigma_px * sigma_px / 1.21918);
 }
 
 fn radial_ratio(d: f32, half_size: vec2<f32>, edge_band: f32) -> f32 {
@@ -307,45 +292,6 @@ fn radial_bend(q: vec2<f32>, d: f32, half_size: vec2<f32>, edge_band: f32, bend_
     let ratio = radial_ratio(d, half_size, edge_band);
     let k = safe_pow(ratio, bend_curve) * smoothstep(1.5 * css_px, -0.5 * css_px, d);
     return -q / max(length(q), 1e-4) * k * radial;
-}
-
-fn sample_frosted_radial(
-    q: vec2<f32>,
-    dq: f32,
-    sigma: f32,
-    half_size: vec2<f32>,
-    corners: vec4<f32>,
-    edge_band: f32,
-    bend_curve: f32,
-    css_px: f32,
-    radial: vec2<f32>,
-    body_center_px: vec2<f32>,
-    unit: f32,
-    surface: vec3<f32>,
-    glass: LiquidGlass,
-) -> vec3<f32> {
-    let lod = max(log2(max(sigma * 0.8 * unit, 1e-4)) - 0.5, 0.0);
-    var sum = vec3<f32>(0.0);
-    var total = 0.0;
-    for (var i: i32 = 0; i < 32; i = i + 1) {
-        let f = f32(i) + 0.5;
-        let r = sqrt(f / 32.0) * 2.5 * sigma;
-        let a = f * GOLDEN_ANGLE;
-        let t = q + r * vec2<f32>(cos(a), sin(a));
-        let dt = glass_shape(t, half_size, corners, glass);
-        let w = exp(-0.5 * r * r / max(sigma * sigma, 1e-4)) * step(dt, 0.0);
-        let tap_uv = to_uv_local(t + radial_bend(t, dt, half_size, edge_band, bend_curve, css_px, radial), body_center_px, unit, glass.backdrop_rect, lod);
-        sum += sample_backdrop(tap_uv, lod, surface) * w;
-        total += w;
-    }
-    if (total > 1e-4) {
-        return sum / total;
-    }
-    return sample_backdrop(
-        to_uv_local(q + radial_bend(q, dq, half_size, edge_band, bend_curve, css_px, radial), body_center_px, unit, glass.backdrop_rect, lod),
-        lod,
-        surface,
-    );
 }
 
 @fragment
@@ -468,10 +414,19 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     }
     let depth = clamp(1.0 - h, 0.0, 1.0);
     let edge = 1.0 - smoothstep(0.0, bevel * edge_band, -dist);
-    let dx = glass_shape(local + vec2<f32>(eps, 0.0), half_size, corners, glass) - dist;
-    let dy = glass_shape(local + vec2<f32>(0.0, eps), half_size, corners, glass) - dist;
-    let perimeter_gradient = vec2<f32>(dx, dy);
-    let dir = perimeter_gradient / max(length(perimeter_gradient), 1e-4);
+    let rim_w = max(glass.metrics.y * 1.1, 1.0) * u_rim_width;
+    let mirror_depth = max(glass.mirror_params.z, 1e-3);
+    let needs_dir = -dist < max(
+        max(bevel * 1.6, bevel + eps * 1.5),
+        max(rim_w * 3.5, max(mirror_depth, 1.5 * css_px)),
+    ) || (textured && glass.bend_mode == BEND_EDGE && band <= 0.0 && edge > 0.0);
+    var dir = vec2<f32>(0.0, 0.0);
+    if (needs_dir) {
+        let dx = glass_shape(local + vec2<f32>(eps, 0.0), half_size, corners, glass) - dist;
+        let dy = glass_shape(local + vec2<f32>(0.0, eps), half_size, corners, glass) - dist;
+        let perimeter_gradient = vec2<f32>(dx, dy);
+        dir = perimeter_gradient / max(length(perimeter_gradient), 1e-4);
+    }
 
     // A tinted body thins its tint toward the rim, so the edge still refracts.
     let tinted = (glass.flags & FLAG_TINTED) != 0u;
@@ -491,14 +446,15 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         let spread = way * pull * (disp * 0.2);
         let split_active = dot(spread, spread) * unit * unit >= 0.04;
         if (frost_blur > 0.0) {
+            let flod = frost_lod(frost_blur, unit);
             if (split_active) {
                 glass_rgb = vec3<f32>(
-                    sample_frosted(base + spread * 0.7778, frost_blur, body_center_px, unit, surface, rect).r,
-                    sample_frosted(base, frost_blur, body_center_px, unit, surface, rect).g,
-                    sample_frosted(base - spread * 0.7778, frost_blur, body_center_px, unit, surface, rect).b,
+                    sample_backdrop(to_uv_local(base + spread * 0.7778, body_center_px, unit, rect, flod), flod, surface).r,
+                    sample_backdrop(to_uv_local(base, body_center_px, unit, rect, flod), flod, surface).g,
+                    sample_backdrop(to_uv_local(base - spread * 0.7778, body_center_px, unit, rect, flod), flod, surface).b,
                 );
             } else {
-                glass_rgb = sample_frosted(base, frost_blur, body_center_px, unit, surface, rect);
+                glass_rgb = sample_backdrop(to_uv_local(base, body_center_px, unit, rect, flod), flod, surface);
             }
         } else if (split_active) {
             let wide = max(log2(max(length(spread) * unit / 3.0, 1.0)), 0.0);
@@ -524,22 +480,20 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         let ratio = radial_ratio(dist, half_size, edge_band);
         let sharp_lod = max(blur_shift, 0.0);
         let rad = glass.dir_radial.zw;
+        let b = radial_bend(local, dist, half_size, edge_band, bend_curve, css_px, rad);
+        let split = disp * 0.35;
         if (frost_blur > 0.0) {
             let sigma = frost_blur * mix(1.0, frost_edge, safe_pow(ratio, 1.3));
-            let frost = sample_frosted_radial(
-                local, dist, sigma, half_size, corners, edge_band, bend_curve, css_px, rad,
-                body_center_px, unit, surface, glass,
-            );
+            let flod = frost_lod(sigma, unit);
+            let frost = sample_bent(local, b, split, flod, body_center_px, unit, surface, rect);
             if (frost_mix < 1.0) {
-                let b = radial_bend(local, dist, half_size, edge_band, bend_curve, css_px, rad);
-                let sharp = sample_bent(local, b, disp * 0.35, sharp_lod, body_center_px, unit, surface, rect);
+                let sharp = sample_bent(local, b, split, sharp_lod, body_center_px, unit, surface, rect);
                 glass_rgb = mix(sharp, frost, frost_mix);
             } else {
                 glass_rgb = frost;
             }
         } else {
-            let b = radial_bend(local, dist, half_size, edge_band, bend_curve, css_px, rad);
-            glass_rgb = sample_bent(local, b, disp * 0.35, sharp_lod, body_center_px, unit, surface, rect);
+            glass_rgb = sample_bent(local, b, split, sharp_lod, body_center_px, unit, surface, rect);
         }
         if (saturation != 1.0) {
             glass_rgb = max(mix(vec3<f32>(dot(glass_rgb, LUMA)), glass_rgb, saturation), vec3<f32>(0.0));
@@ -560,7 +514,8 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         let lod = max(mix(blur_center, blur_edge, safe_pow(bend_edge, 1.3)) + blur_shift, 0.0);
         if (frost_blur > 0.0) {
             let sigma = frost_blur * mix(1.0, frost_edge, safe_pow(bend_edge, 1.3));
-            let frost = sample_frosted(magnified + bend, sigma, body_center_px, unit, surface, rect);
+            let flod = frost_lod(sigma, unit);
+            let frost = sample_bent(magnified, bend, split, flod, body_center_px, unit, surface, rect);
             if (frost_mix < 1.0) {
                 glass_rgb = mix(
                     sample_bent(magnified, bend, split, lod, body_center_px, unit, surface, rect),
@@ -598,17 +553,18 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let right = clamp(dir.x, 0.0, 1.0);
     let left = clamp(-dir.x, 0.0, 1.0);
     let down = clamp(dir.y, 0.0, 1.0);
-    let inner_band = smoothstep(bevel * -0.19, bevel * -0.024, dist);
-    glass_rgb *= dim_f(1.0 - inner_band * (up + left * 0.6 + right * 0.3 + down * 0.15) * u_inner * 2.2);
-    let deep_band = smoothstep(bevel * -0.73, bevel * -0.13, dist);
-    glass_rgb *= dim_f(1.0 - deep_band * left * u_inner * 2.0);
-    let hx = (dist + bevel * 0.45) / (bevel * 0.26);
-    let ring = exp(-hx * hx);
-    glass_rgb *= dim_f(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * u_inner * 1.5);
+    if (-dist < bevel * 1.6 && u_inner > 0.0) {
+        let inner_band = smoothstep(bevel * -0.19, bevel * -0.024, dist);
+        glass_rgb *= dim_f(1.0 - inner_band * (up + left * 0.6 + right * 0.3 + down * 0.15) * u_inner * 2.2);
+        let deep_band = smoothstep(bevel * -0.73, bevel * -0.13, dist);
+        glass_rgb *= dim_f(1.0 - deep_band * left * u_inner * 2.0);
+        let hx = (dist + bevel * 0.45) / (bevel * 0.26);
+        let ring = exp(-hx * hx);
+        glass_rgb *= dim_f(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * u_inner * 1.5);
+    }
 
     // Rim light + Fresnel leaning toward cursor direction.
     let fresnel = safe_pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0);
-    let rim_w = max(glass.metrics.y * 1.1, 1.0) * u_rim_width;
     let rim_line = 1.0 - smoothstep(0.0, rim_w * 1.6, abs(dist + rim_w * 1.8));
     let fall = exp(-(ly / 30.0) * (ly / 30.0));
     let studio = right * right * fall * 0.9 + down * down * 0.2 + left * left * 0.55;
@@ -625,10 +581,8 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     var rim_col = vec3<f32>(1.0);
     // Deep inside, the mirror band is empty and the rim and Fresnel terms that scale
     // rim_col are zero, so nothing below would change the pixel.
-    let mirror_silent = rim_line == 0.0 && fresnel == 0.0 &&
-        -dist >= max(glass.mirror_params.z, 1e-3);
+    let mirror_silent = rim_line == 0.0 && fresnel == 0.0 && -dist >= mirror_depth;
     if (mirror_enabled && (glass.mirror_params.x + glass.mirror_params.y) > 0.0 && !mirror_silent) {
-        let mirror_depth = max(glass.mirror_params.z, 1e-3);
         let mirror_reach = max(glass.mirror_params.w, 1e-3);
         let into = clamp(-dist / mirror_depth, 0.0, 1.0);
         let look = mirror_reach * (1.0 - into);

@@ -1298,10 +1298,42 @@ fragment float4 glass_blit_fragment(GlassBlitVarying input [[stage_in]],
   return scene.read(uint2(input.position.xy));
 }
 
-// Averages a 2x2 block of the next larger mip, as generate_mipmaps does.
+// Separable 10-tap Gaussian downsample (5 bilinear taps per pass, horizontal or vertical
+// selected by `params.xy = (2, 1)` or `(1, 2)` and edge-clamped to `params.zw`).
 fragment float4 glass_downsample_fragment(GlassBlitVarying input [[stage_in]],
-                                          texture2d<float> source [[texture(0)]]) {
-  uint2 p = uint2(input.position.xy) * 2;
-  return 0.25 * (source.read(p) + source.read(p + uint2(1, 0)) +
-                 source.read(p + uint2(0, 1)) + source.read(p + uint2(1, 1)));
+                                          texture2d<float> source [[texture(0)]],
+                                          constant float4 &params [[buffer(0)]]) {
+  constexpr sampler linear_sampler(mag_filter::linear, min_filter::linear,
+                                   address::clamp_to_edge);
+  constexpr float w0 = 0.391178f;
+  constexpr float w1 = 0.244714f;
+  constexpr float w2 = 0.059697f;
+  constexpr float t1 = 1.877541f;
+  constexpr float t2 = 3.768941f;
+
+  float2 center = input.position.xy * params.xy;
+  float2 step_dir = params.xy - float2(1.0f);
+  float2 inv_size = 1.0f / float2(source.get_width(), source.get_height());
+  float2 min_c = float2(0.5f);
+  float2 max_c = params.zw;
+
+  float4 tap0 =
+      source.sample(linear_sampler, clamp(center, min_c, max_c) * inv_size, level(0.0f)) * w0;
+  float4 tap1p =
+      source.sample(linear_sampler, clamp(center + step_dir * t1, min_c, max_c) * inv_size,
+                    level(0.0f)) *
+      w1;
+  float4 tap1n =
+      source.sample(linear_sampler, clamp(center - step_dir * t1, min_c, max_c) * inv_size,
+                    level(0.0f)) *
+      w1;
+  float4 tap2p =
+      source.sample(linear_sampler, clamp(center + step_dir * t2, min_c, max_c) * inv_size,
+                    level(0.0f)) *
+      w2;
+  float4 tap2n =
+      source.sample(linear_sampler, clamp(center - step_dir * t2, min_c, max_c) * inv_size,
+                    level(0.0f)) *
+      w2;
+  return tap0 + tap1p + tap1n + tap2p + tap2n;
 }

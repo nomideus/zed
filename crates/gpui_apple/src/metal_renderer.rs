@@ -151,6 +151,8 @@ pub struct MetalRenderer {
     glass_scene_texture: Option<metal::Texture>,
     /// One batch's backdrop region, copied to the origin and mipmapped.
     glass_backdrop_texture: Option<metal::Texture>,
+    /// Half-width scratch render target for the separable Gaussian backdrop blur pass.
+    glass_blur_scratch_texture: Option<metal::Texture>,
     unit_vertices: metal::Buffer,
     #[allow(clippy::arc_with_non_send_sync)]
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -443,6 +445,7 @@ impl MetalRenderer {
             liquid_glass_groups_scratch: Vec::new(),
             glass_scene_texture: None,
             glass_backdrop_texture: None,
+            glass_blur_scratch_texture: None,
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -496,6 +499,7 @@ impl MetalRenderer {
         // The backdrop cache only grows while the window keeps its size; reallocate it
         // for the new size, as the wgpu renderer does, so shrinking frees it.
         self.glass_backdrop_texture = None;
+        self.glass_blur_scratch_texture = None;
     }
 
     fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
@@ -1045,6 +1049,7 @@ impl MetalRenderer {
             .glass_backdrop_texture
             .as_ref()
             .is_some_and(|texture| texture.width() >= width && texture.height() >= height)
+            && self.glass_blur_scratch_texture.is_some()
         {
             return;
         }
@@ -1058,6 +1063,16 @@ impl MetalRenderer {
         descriptor
             .set_usage(metal::MTLTextureUsage::ShaderRead | metal::MTLTextureUsage::RenderTarget);
         self.glass_backdrop_texture = Some(self.device.new_texture(&descriptor));
+
+        let scratch_descriptor = metal::TextureDescriptor::new();
+        scratch_descriptor.set_width((width / 2).max(1));
+        scratch_descriptor.set_height(height);
+        scratch_descriptor.set_mipmap_level_count(1);
+        scratch_descriptor.set_pixel_format(self.pixel_format);
+        scratch_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+        scratch_descriptor
+            .set_usage(metal::MTLTextureUsage::ShaderRead | metal::MTLTextureUsage::RenderTarget);
+        self.glass_blur_scratch_texture = Some(self.device.new_texture(&scratch_descriptor));
     }
 
     /// Extends the batch's edge pixels over the cache before generating the required mip chain.
@@ -1072,6 +1087,9 @@ impl MetalRenderer {
         instance_bindings: &InstanceBindings,
     ) {
         let Some(backdrop) = &self.glass_backdrop_texture else {
+            return;
+        };
+        let Some(scratch) = &self.glass_blur_scratch_texture else {
             return;
         };
         let used_mips = (needed_mips as u64).clamp(1, backdrop.mipmap_level_count());
@@ -1114,22 +1132,65 @@ impl MetalRenderer {
         encoder.end_encoding();
 
         // generate_mipmaps would rebuild every level of the whole cache; only the
-        // batch's corner and required mip levels are ever sampled.
+        // batch's corner and required mip levels are ever sampled. Build a separable
+        // 10-tap Gaussian pyramid (Pass H -> scratch, Pass V -> mip `level`) so
+        // `liquid_glass.wgsl` can read a single pre-blurred LOD for frosted glass.
         for level in 1..used_mips {
+            let src_active_w = (active_width >> (level - 1)).max(1);
+            let src_active_h = (active_height >> (level - 1)).max(1);
+            let dst_active_w = (active_width >> level).max(1);
+            let dst_active_h = (active_height >> level).max(1);
+            let prev_scale = (1u64 << (level - 1)) as f32;
+            let clamp_x = (rect[2] / prev_scale - 0.5).clamp(0.5, src_active_w as f32 - 0.5);
+            let clamp_y = (rect[3] / prev_scale - 0.5).clamp(0.5, src_active_h as f32 - 0.5);
+            let h_params: [f32; 4] = [2.0, 1.0, clamp_x, src_active_h as f32 - 0.5];
+            let v_params: [f32; 4] = [1.0, 2.0, dst_active_w as f32 - 0.5, clamp_y];
+
             let source = backdrop.new_texture_view_from_slice(
                 self.pixel_format,
                 metal::MTLTextureType::D2,
                 metal::NSRange::new(level - 1, 1),
                 metal::NSRange::new(0, 1),
             );
-            let descriptor = metal::RenderPassDescriptor::new();
-            let attachment = descriptor.color_attachments().object_at(0).unwrap();
-            attachment.set_texture(Some(backdrop));
-            attachment.set_level(level);
-            attachment.set_load_action(metal::MTLLoadAction::DontCare);
-            attachment.set_store_action(metal::MTLStoreAction::Store);
-            let encoder = command_buffer.new_render_command_encoder(descriptor);
-            encoder.set_viewport(metal::MTLViewport {
+            let h_descriptor = metal::RenderPassDescriptor::new();
+            let h_attachment = h_descriptor.color_attachments().object_at(0).unwrap();
+            h_attachment.set_texture(Some(scratch));
+            h_attachment.set_level(0);
+            h_attachment.set_load_action(metal::MTLLoadAction::DontCare);
+            h_attachment.set_store_action(metal::MTLStoreAction::Store);
+            let h_encoder = command_buffer.new_render_command_encoder(h_descriptor);
+            h_encoder.set_viewport(metal::MTLViewport {
+                originX: 0.0,
+                originY: 0.0,
+                width: scratch.width() as f64,
+                height: scratch.height() as f64,
+                znear: 0.0,
+                zfar: 1.0,
+            });
+            h_encoder.set_scissor_rect(metal::MTLScissorRect {
+                x: 0,
+                y: 0,
+                width: dst_active_w,
+                height: src_active_h,
+            });
+            h_encoder.set_render_pipeline_state(&self.glass_downsample_pipeline_state);
+            h_encoder.set_fragment_texture(0, Some(&source));
+            h_encoder.set_fragment_bytes(
+                0,
+                mem::size_of_val(&h_params) as u64,
+                h_params.as_ptr() as *const _,
+            );
+            h_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+            h_encoder.end_encoding();
+
+            let v_descriptor = metal::RenderPassDescriptor::new();
+            let v_attachment = v_descriptor.color_attachments().object_at(0).unwrap();
+            v_attachment.set_texture(Some(backdrop));
+            v_attachment.set_level(level);
+            v_attachment.set_load_action(metal::MTLLoadAction::DontCare);
+            v_attachment.set_store_action(metal::MTLStoreAction::Store);
+            let v_encoder = command_buffer.new_render_command_encoder(v_descriptor);
+            v_encoder.set_viewport(metal::MTLViewport {
                 originX: 0.0,
                 originY: 0.0,
                 width: (backdrop.width() >> level).max(1) as f64,
@@ -1137,16 +1198,21 @@ impl MetalRenderer {
                 znear: 0.0,
                 zfar: 1.0,
             });
-            encoder.set_scissor_rect(metal::MTLScissorRect {
+            v_encoder.set_scissor_rect(metal::MTLScissorRect {
                 x: 0,
                 y: 0,
-                width: active_width >> level,
-                height: active_height >> level,
+                width: dst_active_w,
+                height: dst_active_h,
             });
-            encoder.set_render_pipeline_state(&self.glass_downsample_pipeline_state);
-            encoder.set_fragment_texture(0, Some(&source));
-            encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
-            encoder.end_encoding();
+            v_encoder.set_render_pipeline_state(&self.glass_downsample_pipeline_state);
+            v_encoder.set_fragment_texture(0, Some(scratch));
+            v_encoder.set_fragment_bytes(
+                0,
+                mem::size_of_val(&v_params) as u64,
+                v_params.as_ptr() as *const _,
+            );
+            v_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+            v_encoder.end_encoding();
         }
     }
 

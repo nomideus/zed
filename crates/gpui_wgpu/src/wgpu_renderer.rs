@@ -70,6 +70,46 @@ fn fs_blit(input: BlitVarying) -> @location(0) vec4<f32> {
 }
 "#;
 
+const GLASS_BLUR_SHADER: &str = r#"
+@group(0) @binding(0) var t_src: texture_2d<f32>;
+@group(0) @binding(1) var s_src: sampler;
+@group(1) @binding(0) var<uniform> blur_params: vec4<f32>;
+
+struct BlurVarying {
+    @builtin(position) position: vec4<f32>,
+}
+
+const BLUR_W0: f32 = 0.391178;
+const BLUR_W1: f32 = 0.244714;
+const BLUR_W2: f32 = 0.059697;
+const BLUR_T1: f32 = 1.877541;
+const BLUR_T2: f32 = 3.768941;
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
+    let x = f32((vertex_id << 1u) & 2u);
+    let y = f32(vertex_id & 2u);
+    var out: BlurVarying;
+    out.position = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_glass_blur(input: BlurVarying) -> @location(0) vec4<f32> {
+    let center = input.position.xy * blur_params.xy;
+    let step_dir = blur_params.xy - vec2<f32>(1.0);
+    let inv_size = 1.0 / vec2<f32>(textureDimensions(t_src));
+    let min_c = vec2<f32>(0.5);
+    let max_c = blur_params.zw;
+    let tap0 = textureSampleLevel(t_src, s_src, clamp(center, min_c, max_c) * inv_size, 0.0) * BLUR_W0;
+    let tap1p = textureSampleLevel(t_src, s_src, clamp(center + step_dir * BLUR_T1, min_c, max_c) * inv_size, 0.0) * BLUR_W1;
+    let tap1n = textureSampleLevel(t_src, s_src, clamp(center - step_dir * BLUR_T1, min_c, max_c) * inv_size, 0.0) * BLUR_W1;
+    let tap2p = textureSampleLevel(t_src, s_src, clamp(center + step_dir * BLUR_T2, min_c, max_c) * inv_size, 0.0) * BLUR_W2;
+    let tap2n = textureSampleLevel(t_src, s_src, clamp(center - step_dir * BLUR_T2, min_c, max_c) * inv_size, 0.0) * BLUR_W2;
+    return tap0 + tap1p + tap1n + tap2p + tap2n;
+}
+"#;
+
 fn least_common_multiple(left: u64, right: u64) -> u64 {
     let mut first = left;
     let mut second = right;
@@ -163,6 +203,7 @@ struct WgpuPipelines {
     liquid_glass: Option<wgpu::RenderPipeline>,
     glass_backdrop: Option<wgpu::RenderPipeline>,
     glass_blit: wgpu::RenderPipeline,
+    glass_blur: wgpu::RenderPipeline,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -191,6 +232,7 @@ struct WgpuBindGroupLayouts {
     instances: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
+    glass_blur_params: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -215,6 +257,10 @@ struct GlassResources {
     scene_texture: wgpu::Texture,
     scene_view: wgpu::TextureView,
     scene_blit_bind_group: wgpu::BindGroup,
+    blur_params_buffer: wgpu::Buffer,
+    blur_params_bind_group: wgpu::BindGroup,
+    blur_params_capacity: usize,
+    blur_params_stride: u32,
     backdrop: Option<GlassBackdrop>,
 }
 
@@ -230,6 +276,9 @@ struct GlassBackdrop {
     mip_views: Vec<wgpu::TextureView>,
     bind_group: wgpu::BindGroup,
     mip_source_bind_groups: Vec<wgpu::BindGroup>,
+    blur_scratch_texture: wgpu::Texture,
+    blur_scratch_view: wgpu::TextureView,
+    blur_scratch_bind_group: wgpu::BindGroup,
 }
 
 const GLASS_BACKDROP_GRANULARITY: u32 = 64;
@@ -314,6 +363,8 @@ pub struct WgpuRenderer {
     liquid_glass_scratch: Vec<LiquidGlass>,
     /// Reused each frame for planned `LiquidGlass` backdrop snapshot groups.
     liquid_glass_groups_scratch: Vec<LiquidGlassBackdropGroup>,
+    /// Precomputed dynamic uniform buffer bytes for separable Gaussian backdrop blur passes.
+    glass_blur_params_scratch: Vec<u8>,
 }
 
 impl WgpuRenderer {
@@ -749,6 +800,7 @@ impl WgpuRenderer {
             needs_redraw: false,
             liquid_glass_scratch: Vec::new(),
             liquid_glass_groups_scratch: Vec::new(),
+            glass_blur_params_scratch: Vec::new(),
         })
     }
 
@@ -867,11 +919,26 @@ impl WgpuRenderer {
             ],
         });
 
+        let glass_blur_params = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glass_blur_params_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(16),
+                },
+                count: None,
+            }],
+        });
+
         WgpuBindGroupLayouts {
             globals,
             instances,
             texture,
             surfaces,
+            glass_blur_params,
         }
     }
 
@@ -1280,6 +1347,55 @@ impl WgpuRenderer {
             })
         };
 
+        let glass_blur = {
+            let blur_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui_glass_blur_shader"),
+                source: wgpu::ShaderSource::Wgsl(GLASS_BLUR_SHADER.into()),
+            });
+            let blur_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("glass_blur_layout"),
+                bind_group_layouts: &[Some(&layouts.texture), Some(&layouts.glass_blur_params)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("glass_blur"),
+                layout: Some(&blur_layout),
+                vertex: wgpu::VertexState {
+                    module: &blur_module,
+                    entry_point: Some("vs_fullscreen"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &blur_module,
+                    entry_point: Some("fs_glass_blur"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
         WgpuPipelines {
             quads,
             shadows,
@@ -1293,6 +1409,7 @@ impl WgpuRenderer {
             liquid_glass,
             glass_backdrop,
             glass_blit,
+            glass_blur,
         }
     }
 
@@ -1389,8 +1506,10 @@ impl WgpuRenderer {
             }
             if let Some(glass) = resources.glass_resources.take() {
                 glass.scene_texture.destroy();
+                glass.blur_params_buffer.destroy();
                 if let Some(backdrop) = glass.backdrop {
                     backdrop.texture.destroy();
+                    backdrop.blur_scratch_texture.destroy();
                 }
             }
 
@@ -1445,6 +1564,14 @@ impl WgpuRenderer {
         {
             return;
         }
+        if let Some(old) = resources.glass_resources.take() {
+            old.scene_texture.destroy();
+            old.blur_params_buffer.destroy();
+            if let Some(backdrop) = old.backdrop {
+                backdrop.texture.destroy();
+                backdrop.blur_scratch_texture.destroy();
+            }
+        }
 
         let scene_texture = resources.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glass_scene_texture"),
@@ -1464,6 +1591,23 @@ impl WgpuRenderer {
         });
         let scene_view = scene_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let scene_blit_bind_group = Self::glass_texture_bind_group(resources, &scene_view);
+        let blur_params_stride = resources
+            .device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(16);
+        let blur_params_capacity = 16usize;
+        let blur_params_buffer = resources.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glass_blur_params_buffer"),
+            size: (blur_params_capacity * blur_params_stride as usize) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let blur_params_bind_group = Self::glass_blur_params_bind_group(
+            &resources.device,
+            &resources.bind_group_layouts.glass_blur_params,
+            &blur_params_buffer,
+        );
 
         resources.glass_resources = Some(GlassResources {
             width,
@@ -1471,8 +1615,31 @@ impl WgpuRenderer {
             scene_texture,
             scene_view,
             scene_blit_bind_group,
+            blur_params_buffer,
+            blur_params_bind_group,
+            blur_params_capacity,
+            blur_params_stride,
             backdrop: None,
         });
+    }
+
+    fn glass_blur_params_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        buffer: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glass_blur_params_bind_group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(16),
+                }),
+            }],
+        })
     }
 
     fn glass_texture_bind_group(
@@ -1561,10 +1728,28 @@ impl WgpuRenderer {
             .take(mip_count.saturating_sub(1) as usize)
             .map(|view| Self::glass_texture_bind_group(resources, view))
             .collect();
+        let blur_scratch_texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glass_blur_scratch_texture"),
+            size: wgpu::Extent3d {
+                width: (width / 2).max(1),
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let blur_scratch_view =
+            blur_scratch_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let blur_scratch_bind_group = Self::glass_texture_bind_group(resources, &blur_scratch_view);
 
         if let Some(glass) = resources.glass_resources.as_mut() {
             if let Some(old) = glass.backdrop.take() {
                 old.texture.destroy();
+                old.blur_scratch_texture.destroy();
             }
             glass.backdrop = Some(GlassBackdrop {
                 width,
@@ -1574,6 +1759,9 @@ impl WgpuRenderer {
                 mip_views,
                 bind_group,
                 mip_source_bind_groups,
+                blur_scratch_texture,
+                blur_scratch_view,
+                blur_scratch_bind_group,
             });
         }
     }
@@ -1966,11 +2154,13 @@ impl WgpuRenderer {
 
         if use_glass_target {
             self.ensure_glass_resources();
-            let (max_width, max_height) =
-                liquid_glass.iter().fold((0.0f32, 0.0f32), |(w, h), g| {
-                    (w.max(g.backdrop_rect[2]), h.max(g.backdrop_rect[3]))
+            let (max_width, max_height) = liquid_glass_groups
+                .iter()
+                .fold((0.0f32, 0.0f32), |(w, h), g| {
+                    (w.max(g.rect[2]), h.max(g.rect[3]))
                 });
-            self.ensure_glass_backdrop(max_width as u32, max_height as u32);
+            self.ensure_glass_backdrop(max_width.ceil() as u32, max_height.ceil() as u32);
+            self.upload_glass_blur_params(&liquid_glass_groups);
         }
         let active_view: wgpu::TextureView = if use_glass_target {
             self.resources()
@@ -1992,6 +2182,7 @@ impl WgpuRenderer {
 
         {
             let mut next_group_idx = 0usize;
+            let mut next_blur_slot = 0usize;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2111,6 +2302,7 @@ impl WgpuRenderer {
                                 group.first_instance,
                                 group.rect,
                                 group.mip_count,
+                                &mut next_blur_slot,
                             );
 
                             pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2172,7 +2364,82 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    /// Copies a batch region with edge extension, then rebuilds the required mip chain.
+    fn upload_glass_blur_params(&mut self, groups: &[LiquidGlassBackdropGroup]) {
+        let mut params_bytes = std::mem::take(&mut self.glass_blur_params_scratch);
+        {
+            let resources = self.resources_mut();
+            if let Some(glass) = resources.glass_resources.as_mut()
+                && let Some(backdrop) = glass.backdrop.as_ref()
+            {
+                let stride = glass.blur_params_stride as usize;
+                let needed_slots: usize = groups
+                    .iter()
+                    .map(|group| (group.mip_count.clamp(1, backdrop.mip_count) - 1) as usize * 2)
+                    .sum();
+                if needed_slots > 0 {
+                    if needed_slots > glass.blur_params_capacity {
+                        let new_capacity = needed_slots.next_power_of_two();
+                        glass.blur_params_buffer.destroy();
+                        glass.blur_params_buffer =
+                            resources.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("glass_blur_params_buffer"),
+                                size: (new_capacity * stride) as u64,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            });
+                        glass.blur_params_bind_group = Self::glass_blur_params_bind_group(
+                            &resources.device,
+                            &resources.bind_group_layouts.glass_blur_params,
+                            &glass.blur_params_buffer,
+                        );
+                        glass.blur_params_capacity = new_capacity;
+                    }
+
+                    params_bytes.clear();
+                    params_bytes.resize(needed_slots * stride, 0);
+                    let mut slot = 0usize;
+                    for group in groups {
+                        let used_mips = group.mip_count.clamp(1, backdrop.mip_count);
+                        let step = 1u32 << (used_mips - 1);
+                        let active = |extent: f32, limit: u32| {
+                            (extent.max(0.0).ceil() as u32 + step)
+                                .next_multiple_of(step)
+                                .min(limit)
+                        };
+                        let active_width = active(group.rect[2], backdrop.width);
+                        let active_height = active(group.rect[3], backdrop.height);
+                        for mip in 1..used_mips {
+                            let src_active_w = (active_width >> (mip - 1)).max(1);
+                            let src_active_h = (active_height >> (mip - 1)).max(1);
+                            let dst_active_w = (active_width >> mip).max(1);
+                            let prev_scale = (1u32 << (mip - 1)) as f32;
+                            let clamp_x = (group.rect[2] / prev_scale - 0.5)
+                                .clamp(0.5, src_active_w as f32 - 0.5);
+                            let clamp_y = (group.rect[3] / prev_scale - 0.5)
+                                .clamp(0.5, src_active_h as f32 - 0.5);
+                            let h_params: [f32; 4] = [2.0, 1.0, clamp_x, src_active_h as f32 - 0.5];
+                            let v_params: [f32; 4] = [1.0, 2.0, dst_active_w as f32 - 0.5, clamp_y];
+
+                            let h_offset = slot * stride;
+                            params_bytes[h_offset..h_offset + 16]
+                                .copy_from_slice(bytemuck::bytes_of(&h_params));
+                            let v_offset = (slot + 1) * stride;
+                            params_bytes[v_offset..v_offset + 16]
+                                .copy_from_slice(bytemuck::bytes_of(&v_params));
+                            slot += 2;
+                        }
+                    }
+                    resources
+                        .queue
+                        .write_buffer(&glass.blur_params_buffer, 0, &params_bytes);
+                }
+            }
+        }
+        self.glass_blur_params_scratch = params_bytes;
+    }
+
+    /// Copies a batch region with edge extension, then rebuilds the required mip chain
+    /// with a separable 10-tap Gaussian filter so frosted glass samples one pre-blurred LOD.
     fn prepare_glass_backdrop(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2180,6 +2447,7 @@ impl WgpuRenderer {
         first: u32,
         rect: [f32; 4],
         needed_mips: u32,
+        next_blur_slot: &mut usize,
     ) {
         let resources = self.resources();
         let Some(glass) = resources.glass_resources.as_ref() else {
@@ -2227,24 +2495,56 @@ impl WgpuRenderer {
         }
 
         for mip in 1..used_mips as usize {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("glass_backdrop_downsample"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &backdrop.mip_views[mip],
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            pass.set_scissor_rect(0, 0, active_width >> mip, active_height >> mip);
-            pass.set_pipeline(&resources.pipelines.glass_blit);
-            pass.set_bind_group(0, &backdrop.mip_source_bind_groups[mip - 1], &[]);
-            pass.draw(0..3, 0..1);
+            let src_active_h = (active_height >> (mip - 1)).max(1);
+            let dst_active_w = (active_width >> mip).max(1);
+            let dst_active_h = (active_height >> mip).max(1);
+            let h_offset = (*next_blur_slot as u32) * glass.blur_params_stride;
+            let v_offset = ((*next_blur_slot + 1) as u32) * glass.blur_params_stride;
+            *next_blur_slot += 2;
+
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("glass_backdrop_blur_h"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &backdrop.blur_scratch_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_scissor_rect(0, 0, dst_active_w, src_active_h);
+                pass.set_pipeline(&resources.pipelines.glass_blur);
+                pass.set_bind_group(0, &backdrop.mip_source_bind_groups[mip - 1], &[]);
+                pass.set_bind_group(1, &glass.blur_params_bind_group, &[h_offset]);
+                pass.draw(0..3, 0..1);
+            }
+
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("glass_backdrop_blur_v"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &backdrop.mip_views[mip],
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_scissor_rect(0, 0, dst_active_w, dst_active_h);
+                pass.set_pipeline(&resources.pipelines.glass_blur);
+                pass.set_bind_group(0, &backdrop.blur_scratch_bind_group, &[]);
+                pass.set_bind_group(1, &glass.blur_params_bind_group, &[v_offset]);
+                pass.draw(0..3, 0..1);
+            }
         }
     }
 
@@ -3031,6 +3331,11 @@ mod tests {
     #[test]
     fn glass_blit_shader_is_valid_wgsl() {
         validate_wgsl(GLASS_BLIT_SHADER, naga::valid::Capabilities::empty());
+    }
+
+    #[test]
+    fn glass_blur_shader_is_valid_wgsl() {
+        validate_wgsl(GLASS_BLUR_SHADER, naga::valid::Capabilities::empty());
     }
 
     fn validate_wgsl(source: &str, capabilities: naga::valid::Capabilities) {
