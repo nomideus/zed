@@ -4790,6 +4790,24 @@ impl Window {
         self.next_frame.scene.insert_primitive(glass);
     }
 
+    /// Group all [`LiquidGlass`] primitives painted inside `f` into a single shared
+    /// backdrop snapshot.
+    ///
+    /// Primitives painted before this group are fenced into earlier draw orders so they
+    /// appear in the snapshot; glass primitives painted inside `f` share that snapshot and
+    /// do not refract each other. Nested groups and deferred overlays start fresh groups.
+    pub fn with_liquid_glass_group<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint();
+        let barrier = Bounds::new(
+            Point::default(),
+            self.viewport_size().scale(self.scale_factor()),
+        );
+        self.next_frame.scene.push_liquid_glass_group(barrier);
+        let result = f(self);
+        self.next_frame.scene.pop_liquid_glass_group(barrier);
+        result
+    }
+
     /// Uploads new pixels for an image, retaining same-sized atlas tiles when possible.
     ///
     /// `data.id` must match the image already referenced by the current scene. Returns whether

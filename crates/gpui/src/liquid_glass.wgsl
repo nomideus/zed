@@ -71,9 +71,9 @@ struct LiquidGlass {
     near_shape: array<vec4<f32>, 4>,
     backdrop_rect: vec4<f32>, // [x, y, width, height] copied into t_backdrop, device px
     opacity: f32,
-    pad0: f32,
-    pad1: f32,
-    pad2: f32,
+    backdrop_group: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> globals: GlobalParams;

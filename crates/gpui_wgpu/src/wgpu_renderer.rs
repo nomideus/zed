@@ -3930,4 +3930,124 @@ mod tests {
             "nested overlapping lens failed to trigger second snapshot: {nested_px:?}"
         );
     }
+
+    #[test]
+    fn liquid_glass_backdrop_group_shares_snapshot_across_adjacent_and_nested_lenses() {
+        let context = WgpuContext::new_offscreen().expect("offscreen context");
+        let dimensions = Size {
+            width: DevicePixels(512),
+            height: DevicePixels(160),
+        };
+        let mask = full_mask(512.0, 160.0);
+        let mut renderer = WgpuRenderer::new_offscreen(&context, dimensions).expect("renderer");
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 256.0, 160.0, 0x1d4ed8, mask));
+        scene.insert_primitive(solid_quad(256.0, 0.0, 256.0, 160.0, 0xe11d48, mask));
+
+        scene.push_liquid_glass_group(mask.bounds);
+
+        // Two adjacent frosted cards separated by only 10px (well inside conservative reach).
+        let card_left = Bounds::new(
+            point(ScaledPixels(20.0), ScaledPixels(20.0)),
+            size(ScaledPixels(214.0), ScaledPixels(120.0)),
+        );
+        scene.insert_primitive(LiquidGlass {
+            bounds: card_left,
+            body_bounds: card_left,
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(20.0)),
+            field_radii: Corners::all(ScaledPixels(20.0)),
+            flags: LiquidGlass::FLAG_TEXTURED,
+            refraction_b: [0.0, 0.0, 0.0, 8.0],
+            ..Default::default()
+        });
+
+        let card_right = Bounds::new(
+            point(ScaledPixels(244.0), ScaledPixels(20.0)),
+            size(ScaledPixels(240.0), ScaledPixels(120.0)),
+        );
+        scene.insert_primitive(LiquidGlass {
+            bounds: card_right,
+            body_bounds: card_right,
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(20.0)),
+            field_radii: Corners::all(ScaledPixels(20.0)),
+            flags: LiquidGlass::FLAG_TEXTURED,
+            refraction_b: [0.0, 0.0, 0.0, 8.0],
+            ..Default::default()
+        });
+
+        // Intervening bright green quad painted over card_left.
+        scene.insert_primitive(solid_quad(40.0, 40.0, 160.0, 40.0, 0x22c55e, mask));
+
+        // Nested lens inside the same group over the green quad: shares group 0's snapshot,
+        // so it samples the underlying blue background rather than the green quad.
+        let nested_in_group = Bounds::new(
+            point(ScaledPixels(48.0), ScaledPixels(44.0)),
+            size(ScaledPixels(64.0), ScaledPixels(32.0)),
+        );
+        scene.insert_primitive(LiquidGlass {
+            bounds: nested_in_group,
+            body_bounds: nested_in_group,
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(12.0)),
+            field_radii: Corners::all(ScaledPixels(12.0)),
+            flags: LiquidGlass::FLAG_TEXTURED,
+            ..Default::default()
+        });
+
+        scene.pop_liquid_glass_group(mask.bounds);
+
+        // Ungrouped overlay painted after the group pops: splits into group 1 and sees
+        // the green quad underneath it.
+        let overlay_outside = Bounds::new(
+            point(ScaledPixels(128.0), ScaledPixels(44.0)),
+            size(ScaledPixels(64.0), ScaledPixels(32.0)),
+        );
+        scene.insert_primitive(LiquidGlass {
+            bounds: overlay_outside,
+            body_bounds: overlay_outside,
+            content_mask: mask,
+            corner_radii: Corners::all(ScaledPixels(12.0)),
+            field_radii: Corners::all(ScaledPixels(12.0)),
+            flags: LiquidGlass::FLAG_TEXTURED,
+            ..Default::default()
+        });
+        scene.finish();
+
+        let mut instances = Vec::new();
+        let mut groups = Vec::new();
+        scene.plan_liquid_glass_batches(512, 160, &mut instances, &mut groups);
+        assert_eq!(
+            groups.len(),
+            2,
+            "container lenses must share 1 group and post-pop overlay must take group 2"
+        );
+
+        let mut pixels = vec![0u8; 512 * 160 * 4];
+        renderer
+            .render_to_pixels(&scene, dimensions, &mut pixels)
+            .expect("backdrop group render should succeed");
+
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 512 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let nested_px = px_at(&pixels, 80, 60);
+        assert!(
+            nested_px[2] > nested_px[1] + 40,
+            "nested lens inside group should sample shared blue backdrop, not green quad: {nested_px:?}"
+        );
+        let overlay_px = px_at(&pixels, 160, 60);
+        assert!(
+            overlay_px[1] > overlay_px[2] + 40,
+            "overlay after group pop should snapshot green quad: {overlay_px:?}"
+        );
+        let right_px = px_at(&pixels, 364, 80);
+        assert!(
+            right_px[0] > 140 && right_px[2] < 100,
+            "right card in shared group must preserve red backdrop: {right_px:?}"
+        );
+    }
 }

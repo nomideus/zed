@@ -42,6 +42,8 @@ pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<DrawOrder>,
+    next_liquid_glass_group_id: u32,
+    liquid_glass_group_stack: Vec<(u32, bool)>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<Path<ScaledPixels>>,
@@ -59,6 +61,8 @@ impl Scene {
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
+        self.next_liquid_glass_group_id = 0;
+        self.liquid_glass_group_stack.clear();
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -84,6 +88,32 @@ impl Scene {
     pub fn pop_layer(&mut self) {
         self.layer_stack.pop();
         self.paint_operations.push(PaintOperation::EndLayer);
+    }
+
+    /// Starts an explicit Liquid Glass backdrop snapshot group covering `bounds`.
+    ///
+    /// Inserts an order barrier so primitives painted before this call sort strictly ahead
+    /// of glass lenses inside the group, letting all descendant lenses share one snapshot.
+    pub fn push_liquid_glass_group(&mut self, bounds: Bounds<ScaledPixels>) -> u32 {
+        if !bounds.is_empty() {
+            self.primitive_bounds.insert(bounds);
+        }
+        self.next_liquid_glass_group_id = self.next_liquid_glass_group_id.wrapping_add(1).max(1);
+        let group_id = self.next_liquid_glass_group_id;
+        self.liquid_glass_group_stack.push((group_id, false));
+        self.paint_operations
+            .push(PaintOperation::StartLiquidGlassGroup(bounds));
+        group_id
+    }
+
+    /// Ends the innermost explicit Liquid Glass backdrop snapshot group.
+    pub fn pop_liquid_glass_group(&mut self, bounds: Bounds<ScaledPixels>) {
+        let popped = self.liquid_glass_group_stack.pop();
+        if popped.is_some_and(|(_, had_glass)| had_glass) && !bounds.is_empty() {
+            self.primitive_bounds.insert(bounds);
+        }
+        self.paint_operations
+            .push(PaintOperation::EndLiquidGlassGroup(bounds));
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
@@ -137,7 +167,14 @@ impl Scene {
             }
             Primitive::LiquidGlass(glass) => {
                 glass.order = order;
-                self.liquid_glass.push(*glass);
+                let mut pushed = *glass;
+                if pushed.backdrop_group == 0
+                    && let Some((group_id, had_glass)) = self.liquid_glass_group_stack.last_mut()
+                {
+                    pushed.backdrop_group = *group_id;
+                    *had_glass = true;
+                }
+                self.liquid_glass.push(pushed);
             }
         }
         self.paint_operations
@@ -150,6 +187,12 @@ impl Scene {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartLiquidGlassGroup(bounds) => {
+                    self.push_liquid_glass_group(*bounds);
+                }
+                PaintOperation::EndLiquidGlassGroup(bounds) => {
+                    self.pop_liquid_glass_group(*bounds);
+                }
             }
         }
     }
@@ -166,7 +209,8 @@ impl Scene {
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
-        self.liquid_glass.sort_by_key(|glass| glass.order);
+        self.liquid_glass
+            .sort_by_key(|glass| (glass.order, glass.backdrop_group));
     }
 
     #[cfg_attr(
@@ -242,16 +286,17 @@ impl Scene {
         );
 
         let mut dirty_rects: Vec<Bounds<ScaledPixels>> = Vec::new();
+        let mut active_explicit_group: u32 = 0;
         let mut group_regions: Vec<Bounds<ScaledPixels>> = Vec::new();
         let mut assignments: Vec<(Range<usize>, usize)> = Vec::new();
 
-        let clipped_union = |iter: &mut dyn Iterator<Item = Bounds<ScaledPixels>>| {
-            iter.reduce(|a, b| a.union(&b))
-        };
+        let clipped_union =
+            |iter: &mut dyn Iterator<Item = Bounds<ScaledPixels>>| iter.reduce(|a, b| a.union(&b));
 
         for batch in self.batches() {
             match batch {
                 PrimitiveBatch::LiquidGlass(range) => {
+                    let batch_backdrop_group = instances[range.start].backdrop_group;
                     let batch_sample_bounds = instances[range.clone()]
                         .iter()
                         .map(LiquidGlass::backdrop_sample_bounds)
@@ -264,13 +309,23 @@ impl Scene {
                         .max()
                         .unwrap_or(1);
 
-                    let reuse_idx = groups.len().checked_sub(1).filter(|_| {
-                        !dirty_rects
-                            .iter()
-                            .any(|dirty| dirty.intersects(&batch_sample_bounds))
-                    });
+                    let reuse_idx = if batch_backdrop_group != 0 {
+                        groups
+                            .len()
+                            .checked_sub(1)
+                            .filter(|_| active_explicit_group == batch_backdrop_group)
+                    } else {
+                        groups.len().checked_sub(1).filter(|_| {
+                            !dirty_rects
+                                .iter()
+                                .any(|dirty| dirty.intersects(&batch_sample_bounds))
+                        })
+                    };
 
                     let group_idx = if let Some(idx) = reuse_idx {
+                        if batch_backdrop_group == 0 {
+                            active_explicit_group = 0;
+                        }
                         group_regions[idx] = group_regions[idx].union(&batch_sample_bounds);
                         groups[idx].mip_count = groups[idx].mip_count.max(batch_mips);
                         idx
@@ -283,6 +338,7 @@ impl Scene {
                         });
                         group_regions.push(batch_sample_bounds);
                         dirty_rects.clear();
+                        active_explicit_group = batch_backdrop_group;
                         idx
                     };
 
@@ -393,6 +449,8 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+    StartLiquidGlassGroup(Bounds<ScaledPixels>),
+    EndLiquidGlassGroup(Bounds<ScaledPixels>),
 }
 
 #[derive(Clone)]
@@ -649,14 +707,18 @@ impl<'a> Iterator for BatchIterator<'a> {
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
             PrimitiveKind::LiquidGlass => {
-                let batch_order = self.liquid_glass_iter.peek().unwrap().order;
+                let first = self.liquid_glass_iter.peek().unwrap();
+                let batch_order = first.order;
+                let batch_group = first.backdrop_group;
                 let glass_start = self.liquid_glass_start;
                 let mut glass_end = glass_start + 1;
                 self.liquid_glass_iter.next();
                 while self
                     .liquid_glass_iter
                     .next_if(|glass| {
-                        glass.order == batch_order && (glass.order, batch_kind) < max_order_and_kind
+                        glass.order == batch_order
+                            && glass.backdrop_group == batch_group
+                            && (glass.order, batch_kind) < max_order_and_kind
                     })
                     .is_some()
                 {
@@ -1281,8 +1343,11 @@ pub struct LiquidGlass {
     pub backdrop_rect: [f32; 4],
     /// Opacity applied to the whole lens, including its shadow.
     pub opacity: f32,
+    /// Explicit backdrop snapshot group ID (`0` = automatic dependency detection; non-zero =
+    /// lenses with the same ID share one backdrop snapshot without refracting each other).
+    pub backdrop_group: u32,
     /// Keeps the struct a multiple of 16 bytes without implicit padding.
-    pub _padding: [f32; 3],
+    pub _padding: [u32; 2],
 }
 
 impl LiquidGlass {
@@ -1340,7 +1405,8 @@ impl Default for LiquidGlass {
             near_shape: [[0.0; 4]; 4],
             backdrop_rect: [0.0; 4],
             opacity: 1.0,
-            _padding: [0.0; 3],
+            backdrop_group: 0,
+            _padding: [0; 2],
         }
     }
 }
@@ -1369,14 +1435,9 @@ impl LiquidGlass {
                 max_lod = max_lod.max((sigma * 0.8 * unit).max(1e-4).log2() - 0.5);
             }
             max_lod = max_lod.max(self.refraction_b[0].max(self.refraction_b[1]) + blur_shift);
-            if self.bend_mode == Self::BEND_BEZEL
-                && self.bezel_params[0] > 0.0
-                && frost_blur <= 0.0
+            if self.bend_mode == Self::BEND_BEZEL && self.bezel_params[0] > 0.0 && frost_blur <= 0.0
             {
-                let spread = (self.bezel_params[1].abs()
-                    * self.refraction_a[3].abs()
-                    * 0.2
-                    * unit
+                let spread = (self.bezel_params[1].abs() * self.refraction_a[3].abs() * 0.2 * unit
                     / 3.0)
                     .max(1.0)
                     .log2();
@@ -1464,6 +1525,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(LiquidGlass, near_shape), 432);
         assert_eq!(std::mem::offset_of!(LiquidGlass, backdrop_rect), 496);
         assert_eq!(std::mem::offset_of!(LiquidGlass, opacity), 512);
+        assert_eq!(std::mem::offset_of!(LiquidGlass, backdrop_group), 516);
     }
 
     fn make_glass(x: f32, y: f32, w: f32, h: f32) -> LiquidGlass {
@@ -1608,5 +1670,107 @@ mod tests {
         let mut frosted = make_glass(0.0, 0.0, 100.0, 40.0);
         frosted.refraction_b[3] = 24.0;
         assert!(frosted.max_needed_mip_levels() >= 5);
+    }
+
+    #[test]
+    fn explicit_backdrop_group_shares_snapshot_isolates_siblings_and_replays() {
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(1200.0), ScaledPixels(800.0)),
+            ),
+        };
+        let quad = |x: f32, y: f32, w: f32, h: f32| Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds: Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            ),
+            content_mask: mask,
+            background: Background::from(crate::rgb(0x112233)),
+            border_color: crate::transparent_black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        };
+        let viewport_barrier = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(1200.0), ScaledPixels(800.0)),
+        );
+
+        let mut scene = Scene::default();
+        // Two overlapping background quads before the container (second gets order 2).
+        scene.insert_primitive(quad(0.0, 0.0, 1200.0, 800.0));
+        scene.insert_primitive(quad(500.0, 40.0, 200.0, 120.0));
+
+        let op_start = scene.len();
+        let group_a = scene.push_liquid_glass_group(viewport_barrier);
+        assert_ne!(group_a, 0);
+        // Adjacent siblings (only 12px apart, well inside conservative sample reach) +
+        // intervening text/label quad + nested overlapping control over card 0.
+        scene.insert_primitive(make_glass(20.0, 20.0, 240.0, 140.0));
+        scene.insert_primitive(quad(36.0, 36.0, 120.0, 24.0));
+        scene.insert_primitive(make_glass(40.0, 44.0, 80.0, 32.0));
+        scene.insert_primitive(make_glass(272.0, 20.0, 240.0, 140.0));
+        scene.pop_liquid_glass_group(viewport_barrier);
+        let op_end = scene.len();
+
+        // Background quads must all sort strictly before the container's first glass batch.
+        let mut saw_glass = false;
+        let mut bg_quads_before_first_glass = 0;
+        let mut instances = Vec::new();
+        let mut groups = Vec::new();
+        scene.finish();
+        for batch in scene.batches() {
+            match batch {
+                PrimitiveBatch::LiquidGlass(_) => saw_glass = true,
+                PrimitiveBatch::Quads(r) if !saw_glass => {
+                    bg_quads_before_first_glass += r.len();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(bg_quads_before_first_glass, 2);
+
+        scene.plan_liquid_glass_batches(1200, 800, &mut instances, &mut groups);
+        assert_eq!(
+            groups.len(),
+            1,
+            "adjacent & nested lenses in one container must share a single snapshot"
+        );
+        assert_eq!(instances.len(), 3);
+        assert!(instances.iter().all(|g| g.backdrop_group == group_a));
+
+        // Ungrouped overlay painted after pop overlapping the container splits into group 2.
+        let mut with_overlay = Scene::default();
+        with_overlay.insert_primitive(quad(0.0, 0.0, 1200.0, 800.0));
+        with_overlay.replay(op_start..op_end, &scene);
+        with_overlay.insert_primitive(make_glass(50.0, 40.0, 200.0, 120.0));
+        with_overlay.finish();
+        with_overlay.plan_liquid_glass_batches(1200, 800, &mut instances, &mut groups);
+        assert_eq!(
+            groups.len(),
+            2,
+            "overlay after pop must take a second snapshot"
+        );
+        assert_eq!(groups[0].first_instance, 0);
+        assert_eq!(groups[1].first_instance, 3);
+        assert_eq!(instances[3].backdrop_group, 0);
+
+        // Two separate explicit containers produce two separate snapshot groups, and replay
+        // assigns fresh IDs cleanly.
+        let mut two_containers = Scene::default();
+        two_containers.insert_primitive(quad(0.0, 0.0, 1200.0, 800.0));
+        two_containers.replay(op_start..op_end, &scene);
+        let group_b = two_containers.push_liquid_glass_group(viewport_barrier);
+        two_containers.insert_primitive(make_glass(600.0, 20.0, 120.0, 60.0));
+        two_containers.pop_liquid_glass_group(viewport_barrier);
+        two_containers.finish();
+        two_containers.plan_liquid_glass_batches(1200, 800, &mut instances, &mut groups);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].first_instance, 0);
+        assert_eq!(groups[1].first_instance, 3);
+        assert_ne!(instances[0].backdrop_group, instances[3].backdrop_group);
+        assert_eq!(instances[3].backdrop_group, group_b);
     }
 }
