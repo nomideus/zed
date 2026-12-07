@@ -42,7 +42,7 @@ const SUBPIXEL_SHADERS: &str = concat!(
     include_str!("shaders_subpixel.wgsl"),
 );
 
-const LIQUID_GLASS_SHADERS: &str = include_str!("liquid_glass.wgsl");
+const LIQUID_GLASS_SHADERS: &str = gpui::LIQUID_GLASS_WGSL;
 
 const GLASS_BLIT_SHADER: &str = r#"
 @group(0) @binding(0) var t_src: texture_2d<f32>;

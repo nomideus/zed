@@ -97,18 +97,16 @@ mod macos_build {
         output_path
     }
 
-    /// Translates `gpui_wgpu`'s Liquid Glass WGSL to MSL, so both backends run one
+    /// Translates gpui's Liquid Glass WGSL to MSL, so both backends run one
     /// shader. Resource slots: globals `buffer(0)`, lenses `buffer(1)`, the lens
     /// buffer's byte length `buffer(2)`, backdrop `texture(0)`, sampler `sampler(0)`.
     fn translate_liquid_glass_shader() -> PathBuf {
         use naga::back::msl;
         use std::collections::BTreeMap;
 
-        let wgsl_path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
-            .join("../gpui_wgpu/src/liquid_glass.wgsl");
-        println!("cargo:rerun-if-changed={}", wgsl_path.display());
-        let source = std::fs::read_to_string(&wgsl_path).expect("read liquid_glass.wgsl");
-        let module = naga::front::wgsl::parse_str(&source).expect("parse liquid_glass.wgsl");
+        // gpui is a build-dependency, so a shader edit rebuilds it and reruns this.
+        let module =
+            naga::front::wgsl::parse_str(gpui::LIQUID_GLASS_WGSL).expect("parse liquid_glass.wgsl");
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),

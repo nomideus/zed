@@ -1090,6 +1090,10 @@ impl LiquidGlassFlags {
     pub const TINTED: u32 = 1 << 5;
 }
 
+/// WGSL source for [`LiquidGlass`], shared by every renderer. `gpui_wgpu` runs it
+/// as is and `gpui_apple` translates it to MSL at build time.
+pub const LIQUID_GLASS_WGSL: &str = include_str!("liquid_glass.wgsl");
+
 /// GPU-accelerated Liquid Glass primitive with SDF bevel refraction, chromatic dispersion,
 /// mipmapped frost blur, Fresnel rim lighting, and neighbor cohesion.
 ///
