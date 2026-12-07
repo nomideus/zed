@@ -199,19 +199,22 @@ impl Scene {
         }
     }
 
-    /// Copies [`Scene::liquid_glass`] with `backdrop_rect` filled in for every batch.
+    /// Replaces `instances` with [`Scene::liquid_glass`], `backdrop_rect` filled in for
+    /// every batch. Renderers pass the same buffer every frame, so it is not reallocated.
     ///
     /// A renderer copies only that rect of the frame into its backdrop texture before a
     /// [`PrimitiveBatch::LiquidGlass`], instead of the whole frame. All lenses in one batch
     /// share the union of their sample bounds, clamped to the viewport.
-    pub fn liquid_glass_instances(
+    pub fn fill_liquid_glass_instances(
         &self,
         viewport_width: u32,
         viewport_height: u32,
-    ) -> Vec<LiquidGlass> {
-        let mut instances = self.liquid_glass.clone();
+        instances: &mut Vec<LiquidGlass>,
+    ) {
+        instances.clear();
+        instances.extend_from_slice(&self.liquid_glass);
         if instances.is_empty() {
-            return instances;
+            return;
         }
         let viewport = Bounds::new(
             point(ScaledPixels(0.0), ScaledPixels(0.0)),
@@ -244,7 +247,6 @@ impl Scene {
                 glass.backdrop_rect = rect;
             }
         }
-        instances
     }
 }
 
@@ -1153,7 +1155,7 @@ pub struct LiquidGlass {
     /// Up to 4 neighbor shapes `[radius, field_radius, bridge_softness, bevel]` in design units.
     pub near_shape: [[f32; 4]; 4],
     /// `[x, y, width, height]` of the frame region the renderer copied into the backdrop
-    /// texture, in device pixels. Written by [`Scene::liquid_glass_instances`].
+    /// texture, in device pixels. Written by [`Scene::fill_liquid_glass_instances`].
     pub backdrop_rect: [f32; 4],
     /// Opacity applied to the whole lens, including its shadow.
     pub opacity: f32,
@@ -1253,6 +1255,9 @@ impl LiquidGlass {
         let magnify_out = half * (1.0 / magnify_zoom - 1.0);
         let reach =
             (refract + bezel + frost + radial + mirror) * unit + zoom_out.max(magnify_out) + 64.0;
+        // A NaN or infinite parameter would make the bounds NaN, and the min/max in
+        // union and intersect would silently drop the reach. Copy the whole viewport.
+        let reach = if reach.is_finite() { reach } else { f32::MAX };
         self.body_bounds
             .dilate(ScaledPixels(reach))
             .union(&self.bounds)
@@ -1348,7 +1353,8 @@ mod tests {
 
         // Each batch copies only the union of its lenses' sample bounds, clamped to the
         // viewport, and both lenses of the first batch share that rect.
-        let instances = scene.liquid_glass_instances(800, 600);
+        let mut instances = Vec::new();
+        scene.fill_liquid_glass_instances(800, 600, &mut instances);
         let first = instances[0].backdrop_rect;
         assert_eq!(first, instances[1].backdrop_rect);
         let first_union = instances[0]
@@ -1361,6 +1367,20 @@ mod tests {
         );
         assert!(first[2] < 800.0, "a batch must not copy the whole frame");
         assert_ne!(instances[2].backdrop_rect, first);
+
+        // A non-finite optical parameter must widen the copy, not shrink it to the lens.
+        let mut scene = Scene::default();
+        let mut broken = make_glass(60.0, 30.0, 200.0, 80.0);
+        broken.refraction_a[1] = f32::NAN;
+        scene.insert_primitive(broken);
+        scene.finish();
+        scene.fill_liquid_glass_instances(800, 600, &mut instances);
+        assert_eq!(
+            instances.len(),
+            1,
+            "the buffer is replaced, not appended to"
+        );
+        assert_eq!(instances[0].backdrop_rect, [0.0, 0.0, 800.0, 600.0]);
 
         let _ = px(1.0);
     }

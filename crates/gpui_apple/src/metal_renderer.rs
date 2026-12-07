@@ -141,6 +141,8 @@ pub struct MetalRenderer {
     glass_downsample_pipeline_state: metal::RenderPipelineState,
     glass_blit_pipeline_state: metal::RenderPipelineState,
     glass_sampler: metal::SamplerState,
+    /// Reused each frame for the batch-annotated copy of `Scene::liquid_glass`.
+    liquid_glass_scratch: Vec<LiquidGlass>,
     /// Render target for frames with Liquid Glass when the output texture is
     /// framebuffer-only, because lenses copy from what was already drawn.
     glass_scene_texture: Option<metal::Texture>,
@@ -434,6 +436,7 @@ impl MetalRenderer {
             glass_downsample_pipeline_state,
             glass_blit_pipeline_state,
             glass_sampler,
+            liquid_glass_scratch: Vec::new(),
             glass_scene_texture: None,
             glass_backdrop_texture: None,
             unit_vertices,
@@ -594,9 +597,12 @@ impl MetalRenderer {
             &self.instance_buffer_pool,
             self.is_unified_memory,
         );
-        let liquid_glass = scene.liquid_glass_instances(
+        // Taken out of self for the frame, since drawing borrows self mutably.
+        let mut liquid_glass = mem::take(&mut self.liquid_glass_scratch);
+        scene.fill_liquid_glass_instances(
             viewport_size.width.0.max(0) as u32,
             viewport_size.height.0.max(0) as u32,
+            &mut liquid_glass,
         );
         let instance_bindings = write_instances(scene, &liquid_glass, &mut writer).with_context(|| {
             format!(
@@ -618,6 +624,7 @@ impl MetalRenderer {
             texture,
             viewport_size,
         )?;
+        self.liquid_glass_scratch = liquid_glass;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let instance_buffer = Cell::new(Some(writer.finish()));

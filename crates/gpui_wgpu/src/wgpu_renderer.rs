@@ -309,6 +309,8 @@ pub struct WgpuRenderer {
     device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     surface_configured: bool,
     needs_redraw: bool,
+    /// Reused each frame for the batch-annotated copy of `Scene::liquid_glass`.
+    liquid_glass_scratch: Vec<LiquidGlass>,
 }
 
 impl WgpuRenderer {
@@ -742,6 +744,7 @@ impl WgpuRenderer {
             device_lost: context.device_lost_flag(),
             surface_configured: true,
             needs_redraw: false,
+            liquid_glass_scratch: Vec::new(),
         })
     }
 
@@ -1926,11 +1929,17 @@ impl WgpuRenderer {
     fn record_frame(&mut self, scene: &Scene, frame_view: &wgpu::TextureView) -> Result<()> {
         let use_glass_target =
             !scene.liquid_glass.is_empty() && self.resources().pipelines.liquid_glass.is_some();
-        let liquid_glass = if use_glass_target {
-            scene.liquid_glass_instances(self.surface_config.width, self.surface_config.height)
+        // Taken out of self for the frame, since recording borrows self mutably.
+        let mut liquid_glass = std::mem::take(&mut self.liquid_glass_scratch);
+        if use_glass_target {
+            scene.fill_liquid_glass_instances(
+                self.surface_config.width,
+                self.surface_config.height,
+                &mut liquid_glass,
+            );
         } else {
-            Vec::new()
-        };
+            liquid_glass.clear();
+        }
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &liquid_glass, &mut instance_offset)
@@ -2142,6 +2151,7 @@ impl WgpuRenderer {
         self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
+        self.liquid_glass_scratch = liquid_glass;
         Ok(())
     }
 
