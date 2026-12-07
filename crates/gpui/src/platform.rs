@@ -213,6 +213,9 @@ pub trait Platform: 'static {
     /// Reports the initial system reduced-motion preference and subsequent changes.
     fn on_reduce_motion_changed(&self, _callback: Box<dyn FnMut(bool)>) {}
 
+    /// Reports the initial system reduced-transparency preference and subsequent changes.
+    fn on_reduce_transparency_changed(&self, _callback: Box<dyn FnMut(bool)>) {}
+
     // Mobile platform methods. On mobile the OS owns the application
     // lifecycle: apps are backgrounded, foregrounded, and killed at the
     // system's discretion, and must react rather than decide.

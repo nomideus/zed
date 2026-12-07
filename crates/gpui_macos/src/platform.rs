@@ -161,6 +161,11 @@ unsafe fn build_classes() {
                 on_system_wake as extern "C" fn(&mut Object, Sel, id),
             );
 
+            decl.add_method(
+                sel!(onAccessibilityDisplayOptionsChange:),
+                on_accessibility_display_options_change as extern "C" fn(&mut Object, Sel, id),
+            );
+
             decl.register()
         }
     }
@@ -196,6 +201,9 @@ pub(crate) struct MacPlatformState {
     on_thermal_state_change: Option<Box<dyn FnMut()>>,
     on_system_wake: Option<Box<dyn FnMut()>>,
     system_wake_observer_registered: bool,
+    on_reduce_motion_changed: Option<Box<dyn FnMut(bool)>>,
+    on_reduce_transparency_changed: Option<Box<dyn FnMut(bool)>>,
+    accessibility_display_observer_registered: bool,
     quit: Option<Box<dyn FnMut() -> bool>>,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
@@ -253,6 +261,9 @@ impl MacPlatform {
             on_thermal_state_change: None,
             on_system_wake: None,
             system_wake_observer_registered: false,
+            on_reduce_motion_changed: None,
+            on_reduce_transparency_changed: None,
+            accessibility_display_observer_registered: false,
             menus: None,
             keyboard_mapper,
             cursor_visible: Arc::new(AtomicBool::new(true)),
@@ -312,6 +323,27 @@ impl MacPlatform {
             }
             MacPlatformMode::Embedded(EmbeddedLifecycle::Terminated) => false,
             _ => unreachable!("embedded event loop returned from an invalid state"),
+        }
+    }
+
+    /// Subscribes to the system's accessibility display options and delivers their
+    /// current values. Delivery is asynchronous: callbacks are registered while the
+    /// App is being built, so calling them synchronously would re-enter it.
+    fn observe_accessibility_display(&self) {
+        let registered = self.0.lock().accessibility_display_observer_registered;
+        // SAFETY: APP_CLASS is registered during startup and returns the shared NSApplication.
+        unsafe {
+            if !registered {
+                let app: id = msg_send![APP_CLASS, sharedApplication];
+                let delegate: id = msg_send![app, delegate];
+                // Without a delegate yet, did_finish_launching registers the observer.
+                if delegate != nil {
+                    register_accessibility_display_observer(delegate);
+                    self.0.lock().accessibility_display_observer_registered = true;
+                }
+            }
+            let platform_ptr = self as *const MacPlatform as *mut c_void;
+            DispatchQueue::main().exec_async_f(platform_ptr, deliver_accessibility_display);
         }
     }
 
@@ -1211,6 +1243,16 @@ impl Platform for MacPlatform {
         }
     }
 
+    fn on_reduce_motion_changed(&self, callback: Box<dyn FnMut(bool)>) {
+        self.0.lock().on_reduce_motion_changed = Some(callback);
+        self.observe_accessibility_display();
+    }
+
+    fn on_reduce_transparency_changed(&self, callback: Box<dyn FnMut(bool)>) {
+        self.0.lock().on_reduce_transparency_changed = Some(callback);
+        self.observe_accessibility_display();
+    }
+
     fn thermal_state(&self) -> ThermalState {
         unsafe {
             let process_info: id = msg_send![class!(NSProcessInfo), processInfo];
@@ -1547,6 +1589,13 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
                 register_system_wake_observer(observer);
                 state.system_wake_observer_registered = true;
             }
+            if (state.on_reduce_motion_changed.is_some()
+                || state.on_reduce_transparency_changed.is_some())
+                && !state.accessibility_display_observer_registered
+            {
+                register_accessibility_display_observer(observer);
+                state.accessibility_display_observer_registered = true;
+            }
             (
                 state.finish_launching.take(),
                 matches!(state.mode, MacPlatformMode::Embedded(_)),
@@ -1572,6 +1621,62 @@ unsafe fn register_system_wake_observer(observer: id) {
             name: wake_name
             object: nil
         ];
+    }
+}
+
+unsafe fn register_accessibility_display_observer(observer: id) {
+    // SAFETY: observer is an Objective-C object implementing onAccessibilityDisplayOptionsChange:.
+    unsafe {
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let workspace_center: *mut Object = msg_send![workspace, notificationCenter];
+        let name = ns_string("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification");
+        let _: () = msg_send![workspace_center, addObserver: observer
+            selector: sel!(onAccessibilityDisplayOptionsChange:)
+            name: name
+            object: nil
+        ];
+    }
+}
+
+extern "C" fn on_accessibility_display_options_change(this: &mut Object, _: Sel, _: id) {
+    let Some(platform) = (unsafe { get_mac_platform(this) }) else {
+        return;
+    };
+    let platform_ptr = platform as *const MacPlatform as *mut c_void;
+    // SAFETY: platform lives for the process lifetime while callbacks are registered.
+    unsafe {
+        DispatchQueue::main().exec_async_f(platform_ptr, deliver_accessibility_display);
+    }
+}
+
+extern "C" fn deliver_accessibility_display(context: *mut c_void) {
+    let Some(platform) = registered_mac_platform(context) else {
+        return;
+    };
+    // SAFETY: NSWorkspace is available on the main thread for the process lifetime.
+    let (reduce_motion, reduce_transparency) = unsafe {
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let motion: BOOL = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
+        let transparency: BOOL = msg_send![workspace, accessibilityDisplayShouldReduceTransparency];
+        (motion == YES, transparency == YES)
+    };
+    let callback = platform.0.lock().on_reduce_motion_changed.take();
+    if let Some(mut callback) = callback {
+        callback(reduce_motion);
+        platform
+            .0
+            .lock()
+            .on_reduce_motion_changed
+            .get_or_insert(callback);
+    }
+    let callback = platform.0.lock().on_reduce_transparency_changed.take();
+    if let Some(mut callback) = callback {
+        callback(reduce_transparency);
+        platform
+            .0
+            .lock()
+            .on_reduce_transparency_changed
+            .get_or_insert(callback);
     }
 }
 

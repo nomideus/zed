@@ -765,6 +765,7 @@ pub struct App {
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
     system_reduce_motion: bool,
+    system_reduce_transparency: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     /// Whether the app was created by [`Application::new_inaccessible`]. No
@@ -869,6 +870,7 @@ impl App {
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
                 system_reduce_motion: false,
+                system_reduce_transparency: false,
                 synced_animation_epoch,
                 accessibility_force_disabled: false,
 
@@ -930,6 +932,20 @@ impl App {
                     app.borrow_mut().update(|cx| {
                         if cx.system_reduce_motion != reduce {
                             cx.system_reduce_motion = reduce;
+                            cx.refresh_windows();
+                        }
+                    });
+                }
+            }
+        }));
+
+        platform.on_reduce_transparency_changed(Box::new({
+            let app = Rc::downgrade(&app);
+            move |reduce| {
+                if let Some(app) = app.upgrade() {
+                    app.borrow_mut().update(|cx| {
+                        if cx.system_reduce_transparency != reduce {
+                            cx.system_reduce_transparency = reduce;
                             cx.refresh_windows();
                         }
                     });
@@ -1083,6 +1099,11 @@ impl App {
             self.reduce_motion = reduce_motion;
             self.refresh_windows();
         }
+    }
+
+    /// Returns whether the system asks for opaque surfaces instead of translucent ones.
+    pub fn reduce_transparency(&self) -> bool {
+        self.system_reduce_transparency
     }
 
     /// Schedules all windows in the application to be redrawn. This can be called
