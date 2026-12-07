@@ -1067,7 +1067,8 @@ pub enum LiquidGlassBendMode {
 pub struct LiquidGlassFlags;
 
 impl LiquidGlassFlags {
-    /// Sample and refract the backdrop texture (`clear` material when set, `tinted` when clear).
+    /// Sample and refract the backdrop texture. When clear, the body is an opaque
+    /// `surface_color` to `tint_color` gradient.
     pub const TEXTURED: u32 = 1 << 0;
     /// Start the drop shadow flush at the glass perimeter rather than offset outward.
     pub const SHADOW_FLUSH: u32 = 1 << 1;
@@ -1077,6 +1078,9 @@ impl LiquidGlassFlags {
     pub const HAS_OUTLINE: u32 = 1 << 3;
     /// Sample surrounding backdrop pixels for colored rim reflections.
     pub const MIRROR_ENABLED: u32 = 1 << 4;
+    /// Thin the tint and frost toward the rim by `edge_clear`, so a tinted body
+    /// keeps a clear refracting edge.
+    pub const TINTED: u32 = 1 << 5;
 }
 
 /// GPU-accelerated Liquid Glass primitive with SDF bevel refraction, chromatic dispersion,
@@ -1170,6 +1174,8 @@ impl LiquidGlass {
     pub const FLAG_HAS_OUTLINE: u32 = LiquidGlassFlags::HAS_OUTLINE;
     /// Sample surrounding pixels for colored rim reflections.
     pub const FLAG_MIRROR_ENABLED: u32 = LiquidGlassFlags::MIRROR_ENABLED;
+    /// See [`LiquidGlassFlags::TINTED`].
+    pub const FLAG_TINTED: u32 = LiquidGlassFlags::TINTED;
 }
 
 impl Default for LiquidGlass {

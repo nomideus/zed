@@ -89,6 +89,7 @@ const FLAG_SHADOW_FLUSH: u32 = 2u;
 const FLAG_CURSOR_LIGHT: u32 = 4u;
 const FLAG_HAS_OUTLINE: u32 = 8u;
 const FLAG_MIRROR_ENABLED: u32 = 16u;
+const FLAG_TINTED: u32 = 32u;
 
 const BEND_EDGE: u32 = 0u;
 const BEND_RADIAL: u32 = 1u;
@@ -428,6 +429,9 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let perimeter_gradient = vec2<f32>(dx, dy);
     let dir = perimeter_gradient / max(length(perimeter_gradient), 1e-4);
 
+    // A tinted body thins its tint toward the rim, so the edge still refracts.
+    let tinted = (glass.flags & FLAG_TINTED) != 0u;
+    let tint_keep = select(1.0, 1.0 - edge * edge_clear, tinted);
     let blur_shift = log2(max(unit / 2.27, 1e-3));
     var glass_rgb = vec3<f32>(0.0);
 
@@ -529,7 +533,7 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
             glass_rgb = max(mix(vec3<f32>(dot(glass_rgb, LUMA)), glass_rgb, saturation), vec3<f32>(0.0));
         }
         if (tint_alpha > 0.0) {
-            glass_rgb = mix(glass_rgb, tint, tint_alpha);
+            glass_rgb = mix(glass_rgb, tint, tint_alpha * tint_keep);
         }
     } else {
         glass_rgb = mix(surface, tint, 1.0 - edge * edge_clear);
@@ -542,7 +546,7 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
 
     // Frosted resting state (used by Slider/Switch knobs at rest).
     if (textured && frost_cover > 0.0) {
-        glass_rgb = mix(glass_rgb, tint, frost_cover);
+        glass_rgb = mix(glass_rgb, tint, frost_cover * tint_keep);
     }
 
     // Inner shading inside the rim.

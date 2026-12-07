@@ -2152,6 +2152,31 @@ mod tests {
     }
 
     #[test]
+    fn tinted_liquid_glass_shows_the_backdrop_through_its_tint_on_metal() {
+        let mut tinted = lens(1.0);
+        tinted.flags |= LiquidGlass::FLAG_TINTED;
+        tinted.tint_color = [0.12, 0.16, 0.23, 0.3];
+        tinted.refraction_b[2] = 0.24;
+        let clear = render(Some(lens(1.0)));
+        let tinted = render(Some(tinted));
+        let luma = |p: &image::Rgba<u8>| p[0] as i32 + p[1] as i32 + p[2] as i32;
+
+        // Neighbouring stripes still differ through the tint.
+        let (red, navy) = (
+            luma(tinted.get_pixel(120, 128)),
+            luma(tinted.get_pixel(136, 128)),
+        );
+        assert!(
+            (red - navy).abs() > 60,
+            "tinted body is opaque: {red} vs {navy}"
+        );
+        assert!(
+            luma(tinted.get_pixel(120, 128)) < luma(clear.get_pixel(120, 128)),
+            "the dark tint must darken the body"
+        );
+    }
+
+    #[test]
     fn liquid_glass_opacity_scales_the_whole_lens_on_metal() {
         let plain = render(None);
         let hidden = render(Some(lens(0.0)));
