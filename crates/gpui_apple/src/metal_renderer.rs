@@ -7,8 +7,9 @@ use cocoa::{
     quartzcore::AutoresizingMask,
 };
 use gpui::{
-    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, LiquidGlass, PaintSurface, Path,
-    Point, PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
+    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, LiquidGlass,
+    LiquidGlassBackdropGroup, PaintSurface, Path, Point, PrimitiveBatch, ScaledPixels, Scene, Size,
+    point, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -143,6 +144,8 @@ pub struct MetalRenderer {
     glass_sampler: metal::SamplerState,
     /// Reused each frame for the batch-annotated copy of `Scene::liquid_glass`.
     liquid_glass_scratch: Vec<LiquidGlass>,
+    /// Reused each frame for planned `LiquidGlass` backdrop snapshot groups.
+    liquid_glass_groups_scratch: Vec<LiquidGlassBackdropGroup>,
     /// Render target for frames with Liquid Glass when the output texture is
     /// framebuffer-only, because lenses copy from what was already drawn.
     glass_scene_texture: Option<metal::Texture>,
@@ -437,6 +440,7 @@ impl MetalRenderer {
             glass_blit_pipeline_state,
             glass_sampler,
             liquid_glass_scratch: Vec::new(),
+            liquid_glass_groups_scratch: Vec::new(),
             glass_scene_texture: None,
             glass_backdrop_texture: None,
             unit_vertices,
@@ -599,10 +603,12 @@ impl MetalRenderer {
         );
         // Taken out of self for the frame, since drawing borrows self mutably.
         let mut liquid_glass = mem::take(&mut self.liquid_glass_scratch);
-        scene.fill_liquid_glass_instances(
+        let mut liquid_glass_groups = mem::take(&mut self.liquid_glass_groups_scratch);
+        scene.plan_liquid_glass_batches(
             viewport_size.width.0.max(0) as u32,
             viewport_size.height.0.max(0) as u32,
             &mut liquid_glass,
+            &mut liquid_glass_groups,
         );
         let instance_bindings = write_instances(scene, &liquid_glass, &mut writer).with_context(|| {
             format!(
@@ -619,12 +625,14 @@ impl MetalRenderer {
         let command_buffer = self.draw_primitives_to_texture(
             scene,
             &liquid_glass,
+            &liquid_glass_groups,
             &instance_bindings,
             &mut writer,
             texture,
             viewport_size,
         )?;
         self.liquid_glass_scratch = liquid_glass;
+        self.liquid_glass_groups_scratch = liquid_glass_groups;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
         let instance_buffer = Cell::new(Some(writer.finish()));
@@ -832,6 +840,7 @@ impl MetalRenderer {
         &mut self,
         scene: &Scene,
         liquid_glass: &[LiquidGlass],
+        liquid_glass_groups: &[LiquidGlassBackdropGroup],
         instance_bindings: &InstanceBindings,
         writer: &mut InstanceBufferWriter,
         output_texture: &metal::TextureRef,
@@ -850,11 +859,13 @@ impl MetalRenderer {
         } else {
             None
         };
-        if !liquid_glass.is_empty() {
-            let (width, height) = liquid_glass.iter().fold((0.0f32, 0.0f32), |(w, h), g| {
-                (w.max(g.backdrop_rect[2]), h.max(g.backdrop_rect[3]))
-            });
-            self.ensure_glass_backdrop_texture(width as u64, height as u64);
+        if !liquid_glass_groups.is_empty() {
+            let (width, height) = liquid_glass_groups
+                .iter()
+                .fold((0.0f32, 0.0f32), |(w, h), g| {
+                    (w.max(g.rect[2]), h.max(g.rect[3]))
+                });
+            self.ensure_glass_backdrop_texture(width.ceil() as u64, height.ceil() as u64);
         }
         let texture: &metal::TextureRef = glass_scene_texture.as_deref().unwrap_or(output_texture);
 
@@ -864,6 +875,7 @@ impl MetalRenderer {
             viewport_size,
             Some(metal::MTLClearColor::new(0., 0., 0., alpha)),
         );
+        let mut next_group_idx = 0usize;
 
         for batch in scene.batches() {
             match batch {
@@ -930,21 +942,32 @@ impl MetalRenderer {
                     command_encoder,
                 ),
                 PrimitiveBatch::LiquidGlass(range) => {
-                    command_encoder.end_encoding();
-                    self.prepare_glass_backdrop(
-                        command_buffer,
-                        texture,
-                        range.start,
-                        liquid_glass[range.start].backdrop_rect,
-                        liquid_glass_byte_size,
-                        instance_bindings,
-                    );
-                    command_encoder = new_command_encoder_for_texture(
-                        command_buffer,
-                        texture,
-                        viewport_size,
-                        None,
-                    );
+                    if range.is_empty() {
+                        continue;
+                    }
+                    if liquid_glass_groups
+                        .get(next_group_idx)
+                        .is_some_and(|group| group.first_instance == range.start as u32)
+                    {
+                        let group = liquid_glass_groups[next_group_idx];
+                        next_group_idx += 1;
+                        command_encoder.end_encoding();
+                        self.prepare_glass_backdrop(
+                            command_buffer,
+                            texture,
+                            group.first_instance as usize,
+                            group.rect,
+                            group.mip_count,
+                            liquid_glass_byte_size,
+                            instance_bindings,
+                        );
+                        command_encoder = new_command_encoder_for_texture(
+                            command_buffer,
+                            texture,
+                            viewport_size,
+                            None,
+                        );
+                    }
                     self.draw_liquid_glass(
                         range,
                         liquid_glass_byte_size,
@@ -1037,22 +1060,23 @@ impl MetalRenderer {
         self.glass_backdrop_texture = Some(self.device.new_texture(&descriptor));
     }
 
-    /// Extends the batch's edge pixels over the cache before generating mips.
+    /// Extends the batch's edge pixels over the cache before generating the required mip chain.
     fn prepare_glass_backdrop(
         &self,
         command_buffer: &metal::CommandBufferRef,
         scene_texture: &metal::TextureRef,
         first: usize,
         rect: [f32; 4],
+        needed_mips: u32,
         liquid_glass_byte_size: u32,
         instance_bindings: &InstanceBindings,
     ) {
         let Some(backdrop) = &self.glass_backdrop_texture else {
             return;
         };
-        let mip_count = backdrop.mipmap_level_count();
+        let used_mips = (needed_mips as u64).clamp(1, backdrop.mipmap_level_count());
         let (active_width, active_height) =
-            glass_backdrop_active_size(rect, backdrop.width(), backdrop.height(), mip_count);
+            glass_backdrop_active_size(rect, backdrop.width(), backdrop.height(), used_mips);
         let encoder = new_command_encoder_for_texture(
             command_buffer,
             backdrop,
@@ -1090,8 +1114,8 @@ impl MetalRenderer {
         encoder.end_encoding();
 
         // generate_mipmaps would rebuild every level of the whole cache; only the
-        // batch's corner is ever sampled.
-        for level in 1..mip_count {
+        // batch's corner and required mip levels are ever sampled.
+        for level in 1..used_mips {
             let source = backdrop.new_texture_view_from_slice(
                 self.pixel_format,
                 metal::MTLTextureType::D2,
@@ -2303,5 +2327,102 @@ mod tests {
                 "channel {channel}: half opacity {h} is not between {p} and {f}"
             );
         }
+    }
+
+    #[test]
+    fn liquid_glass_shared_group_and_nested_overlap_render_correctly_on_metal() {
+        let mut renderer = MetalRenderer::new_headless(
+            Arc::new(Mutex::new(InstanceBufferPool::default())),
+            MTLPixelFormat::BGRA8Unorm,
+        );
+        let full_mask = ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(512.0), ScaledPixels(160.0)),
+            ),
+        };
+        let solid_quad = |x: f32, y: f32, w: f32, h: f32, hex: u32| Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds: Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            ),
+            content_mask: full_mask,
+            background: rgb(hex).into(),
+            border_color: transparent_black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        };
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 256.0, 160.0, 0x1d4ed8));
+        scene.insert_primitive(solid_quad(256.0, 0.0, 256.0, 160.0, 0xe11d48));
+
+        let left_lens = Bounds::new(
+            point(ScaledPixels(24.0), ScaledPixels(24.0)),
+            size(ScaledPixels(120.0), ScaledPixels(96.0)),
+        );
+        scene.insert_primitive(LiquidGlass {
+            bounds: left_lens,
+            body_bounds: left_lens,
+            content_mask: full_mask,
+            corner_radii: Corners::all(ScaledPixels(20.0)),
+            field_radii: Corners::all(ScaledPixels(20.0)),
+            tint_color: [0.1, 0.9, 0.4, 0.65],
+            flags: LiquidGlass::FLAG_TEXTURED | LiquidGlass::FLAG_TINTED,
+            refraction_b: [0.0, 0.0, 0.0, 6.0],
+            ..Default::default()
+        });
+        scene.insert_primitive(solid_quad(40.0, 40.0, 60.0, 24.0, 0xfacc15));
+
+        let right_lens = Bounds::new(
+            point(ScaledPixels(368.0), ScaledPixels(24.0)),
+            size(ScaledPixels(120.0), ScaledPixels(96.0)),
+        );
+        scene.insert_primitive(LiquidGlass {
+            bounds: right_lens,
+            body_bounds: right_lens,
+            content_mask: full_mask,
+            corner_radii: Corners::all(ScaledPixels(20.0)),
+            field_radii: Corners::all(ScaledPixels(20.0)),
+            flags: LiquidGlass::FLAG_TEXTURED,
+            refraction_b: [0.0, 0.0, 0.0, 6.0],
+            ..Default::default()
+        });
+
+        let nested_lens = Bounds::new(
+            point(ScaledPixels(44.0), ScaledPixels(32.0)),
+            size(ScaledPixels(72.0), ScaledPixels(52.0)),
+        );
+        scene.insert_primitive(LiquidGlass {
+            bounds: nested_lens,
+            body_bounds: nested_lens,
+            content_mask: full_mask,
+            corner_radii: Corners::all(ScaledPixels(16.0)),
+            field_radii: Corners::all(ScaledPixels(16.0)),
+            flags: LiquidGlass::FLAG_TEXTURED,
+            ..Default::default()
+        });
+        scene.finish();
+
+        let mut instances = Vec::new();
+        let mut groups = Vec::new();
+        scene.plan_liquid_glass_batches(512, 160, &mut instances, &mut groups);
+        assert_eq!(groups.len(), 2);
+
+        let image = renderer
+            .render_scene_to_image(&scene, size(DevicePixels(512), DevicePixels(160)))
+            .expect("grouped + overlapping Metal glass render should succeed");
+        let right_px = image.get_pixel(428, 72);
+        assert!(
+            right_px[0] > 180 && right_px[2] < 100,
+            "right lens sampled wrong backdrop on Metal: {right_px:?}"
+        );
+        let nested_px = image.get_pixel(70, 52);
+        assert!(
+            nested_px[0] > 180 && nested_px[1] > 150 && nested_px[2] < 100,
+            "nested overlapping lens failed to trigger second snapshot on Metal: {nested_px:?}"
+        );
     }
 }
