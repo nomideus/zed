@@ -124,7 +124,10 @@ fn fs_glass_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
     // Extend the last row/column across the cached allocation before mip generation.
     // A smaller batch must never blur stale pixels from the preceding batch.
     let pixel = input.rect.xy + clamp(input.position.xy, vec2<f32>(0.5), max(input.rect.zw - 0.5, vec2<f32>(0.5)));
-    return textureLoad(t_backdrop, vec2<i32>(pixel), 0);
+    // textureLoad does not clamp, and the MSL translation has no bounds checks. An empty
+    // rect at the right or bottom edge would otherwise read one texel past the frame.
+    let last = vec2<i32>(textureDimensions(t_backdrop, 0)) - vec2<i32>(1);
+    return textureLoad(t_backdrop, clamp(vec2<i32>(pixel), vec2<i32>(0), last), 0);
 }
 
 fn to_device_position(px_pos: vec2<f32>) -> vec4<f32> {

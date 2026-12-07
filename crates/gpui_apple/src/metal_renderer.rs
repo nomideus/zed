@@ -476,6 +476,9 @@ impl MetalRenderer {
             }
         }
         self.update_path_intermediate_textures(size);
+        // The backdrop cache only grows while the window keeps its size; reallocate it
+        // for the new size, as the wgpu renderer does, so shrinking frees it.
+        self.glass_backdrop_texture = None;
     }
 
     fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
