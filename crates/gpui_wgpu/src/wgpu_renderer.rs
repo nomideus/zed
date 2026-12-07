@@ -1484,8 +1484,10 @@ impl WgpuRenderer {
                 .next_multiple_of(GLASS_BACKDROP_GRANULARITY)
                 .min(limit)
         };
-        let width = round_up(min_width, glass.width);
-        let height = round_up(min_height, glass.height);
+        let width =
+            round_up(min_width, glass.width).max(glass.backdrop.as_ref().map_or(0, |b| b.width));
+        let height =
+            round_up(min_height, glass.height).max(glass.backdrop.as_ref().map_or(0, |b| b.height));
         if glass
             .backdrop
             .as_ref()
@@ -3096,6 +3098,92 @@ mod tests {
             std::fs::create_dir_all(parent).ok();
         }
         std::fs::write(path, png).expect("write verification PNG");
+    }
+
+    #[test]
+    fn liquid_glass_region_matches_full_backdrop_for_negative_magnify() {
+        let context = WgpuContext::new_offscreen().expect("offscreen context");
+        let size_px = Size {
+            width: DevicePixels(1024),
+            height: DevicePixels(512),
+        };
+        let mut renderer = WgpuRenderer::new_offscreen(&context, size_px).expect("renderer");
+        let mask = full_mask(1024.0, 512.0);
+        let mut saturated_interior = None;
+        for magnify in [0.0, -0.5, -0.75, -1.0, -2.0, 0.5] {
+            let mut outputs = Vec::new();
+            for full_backdrop in [false, true] {
+                let mut scene = Scene::default();
+                for col in 0..128 {
+                    let color =
+                        ((col * 37 % 256) << 16) | ((col * 71 % 256) << 8) | (col * 19 % 256);
+                    scene.insert_primitive(solid_quad(
+                        col as f32 * 8.0,
+                        0.0,
+                        8.0,
+                        512.0,
+                        color,
+                        mask,
+                    ));
+                }
+                let body = Bounds::new(
+                    point(ScaledPixels(352.0), ScaledPixels(192.0)),
+                    size(ScaledPixels(320.0), ScaledPixels(128.0)),
+                );
+                scene.insert_primitive(LiquidGlass {
+                    bounds: body.dilate(ScaledPixels(16.0)),
+                    body_bounds: body,
+                    content_mask: mask,
+                    metrics: [1.0, 1.0, 1.0, 8.0],
+                    refraction_a: [0.0, 0.0, magnify, 0.0],
+                    refraction_b: [0.0, 0.0, 0.0, 0.0],
+                    // Edge mode ignores bezel pull, but its conservative sample bound
+                    // forces a full-frame copy without changing raster geometry.
+                    bezel_params: [0.0, if full_backdrop { 1024.0 } else { 0.0 }, 1.0, 0.0],
+                    shadow_params: [0.0; 4],
+                    flags: LiquidGlass::FLAG_TEXTURED,
+                    ..Default::default()
+                });
+                scene.finish();
+                let mut pixels = vec![0; 1024 * 512 * 4];
+                renderer
+                    .render_to_pixels(&scene, size_px, &mut pixels)
+                    .expect("glass pixels");
+                if let Some(path) = std::env::var_os("GPUI_LIQUID_GLASS_DUMP_PNG") {
+                    let path = std::path::Path::new(&path).with_file_name(format!(
+                        "glass-magnify-{magnify}-full-{full_backdrop}.png"
+                    ));
+                    write_uncompressed_png(&path, 1024, 512, &pixels);
+                }
+                outputs.push(pixels);
+            }
+            let max_error = outputs[0]
+                .iter()
+                .zip(&outputs[1])
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_error <= 1,
+                "ROI must preserve sampling for magnify={magnify}, max error={max_error}"
+            );
+            // Here h=1: all magnify <= -0.75 must produce the same 4x expansion.
+            let interior: Vec<u8> = (245..267)
+                .flat_map(|y| {
+                    outputs[0][(y * 1024 + 440) * 4..(y * 1024 + 580) * 4]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            if magnify == -0.75 {
+                saturated_interior = Some(interior);
+            } else if magnify < -0.75 {
+                assert!(
+                    saturated_interior.as_ref() == Some(&interior),
+                    "magnify must saturate before division by zero"
+                );
+            }
+        }
     }
 
     #[test]

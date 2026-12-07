@@ -1222,7 +1222,7 @@ impl LiquidGlass {
         let refract = self.refraction_a[1].abs() * dispersion;
         let bezel = self.bezel_params[1].abs() * dispersion;
         let frost = 2.5 * self.refraction_b[3].max(0.0) * self.refraction_c[1].max(1.0);
-        let radial = self.dir_radial[2].abs().max(self.dir_radial[3].abs());
+        let radial = self.dir_radial[2].abs().max(self.dir_radial[3].abs()) * dispersion;
         let mirror = if self.flags & LiquidGlassFlags::MIRROR_ENABLED != 0 {
             self.mirror_params[3].abs() * 1.8
         } else {
@@ -1237,7 +1237,11 @@ impl LiquidGlass {
             * 0.5;
         let zoom = self.bezel_params[2].clamp(0.25, 8.0);
         let zoom_out = half * (1.0 / zoom - 1.0).max(0.0);
-        let reach = (refract + bezel + frost + radial + mirror) * unit + zoom_out + 64.0;
+        // Match the shader's denominator floor; negative magnify expands samples.
+        let magnify_zoom = (1.0 + self.refraction_a[2]).clamp(0.25, 1.0);
+        let magnify_out = half * (1.0 / magnify_zoom - 1.0);
+        let reach =
+            (refract + bezel + frost + radial + mirror) * unit + zoom_out.max(magnify_out) + 64.0;
         self.body_bounds
             .dilate(ScaledPixels(reach))
             .union(&self.bounds)

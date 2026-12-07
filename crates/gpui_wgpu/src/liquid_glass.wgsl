@@ -1,4 +1,24 @@
 // Liquid Glass shader for gpui_wgpu, ported from bilalgursen/liquid-glass (MIT).
+// Copyright (c) 2026 Bilal Abdullah Gürşen
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
 // Renders refracting glass lenses with chromatic dispersion, mipmapped frost blur,
 // Fresnel rim highlights, surrounding mirror reflections, drop shadows, and cohesion.
 
@@ -405,7 +425,8 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let edge = 1.0 - smoothstep(0.0, bevel * edge_band, -dist);
     let dx = glass_shape(local + vec2<f32>(eps, 0.0), half_size, corners, glass) - dist;
     let dy = glass_shape(local + vec2<f32>(0.0, eps), half_size, corners, glass) - dist;
-    let dir = normalize(vec2<f32>(dx, dy) + vec2<f32>(1e-6));
+    let perimeter_gradient = vec2<f32>(dx, dy);
+    let dir = perimeter_gradient / max(length(perimeter_gradient), 1e-4);
 
     let blur_shift = log2(max(unit / 2.27, 1e-3));
     var glass_rgb = vec3<f32>(0.0);
@@ -485,7 +506,7 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
             bend_dir = normalize(vec2<f32>(fdx, fdy) + vec2<f32>(1e-6));
             bend_edge = 1.0 - smoothstep(0.0, band, -fd);
         }
-        let magnified = local / (magnify * h + 1.0);
+        let magnified = local / max(magnify * h + 1.0, 0.25);
         let bend = -bend_dir * refract * safe_pow(bend_edge, bend_curve);
         let split = disp * 0.35;
         let lod = max(mix(blur_center, blur_edge, safe_pow(bend_edge, 1.3)) + blur_shift, 0.0);
