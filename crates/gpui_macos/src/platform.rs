@@ -336,14 +336,17 @@ impl MacPlatform {
             if !registered {
                 let app: id = msg_send![APP_CLASS, sharedApplication];
                 let delegate: id = msg_send![app, delegate];
-                // Without a delegate yet, did_finish_launching registers the observer.
+                // Without a delegate yet, did_finish_launching registers the observer
+                // and delivers the initial values once AppKit registration exists.
                 if delegate != nil {
                     register_accessibility_display_observer(delegate);
                     self.0.lock().accessibility_display_observer_registered = true;
                 }
             }
             let platform_ptr = self as *const MacPlatform as *mut c_void;
-            DispatchQueue::main().exec_async_f(platform_ptr, deliver_accessibility_display);
+            if REGISTERED_MAC_PLATFORM.load(Ordering::Acquire) == platform_ptr {
+                DispatchQueue::main().exec_async_f(platform_ptr, deliver_accessibility_display);
+            }
         }
     }
 
@@ -1583,24 +1586,31 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
         let Some(platform) = get_mac_platform(this) else {
             return;
         };
-        let (callback, embedded) = {
+        let (callback, embedded, deliver_accessibility) = {
             let mut state = platform.0.lock();
             if state.on_system_wake.is_some() && !state.system_wake_observer_registered {
                 register_system_wake_observer(observer);
                 state.system_wake_observer_registered = true;
             }
-            if (state.on_reduce_motion_changed.is_some()
-                || state.on_reduce_transparency_changed.is_some())
-                && !state.accessibility_display_observer_registered
-            {
+            let wants_accessibility = state.on_reduce_motion_changed.is_some()
+                || state.on_reduce_transparency_changed.is_some();
+            if wants_accessibility && !state.accessibility_display_observer_registered {
                 register_accessibility_display_observer(observer);
                 state.accessibility_display_observer_registered = true;
             }
             (
                 state.finish_launching.take(),
                 matches!(state.mode, MacPlatformMode::Embedded(_)),
+                wants_accessibility,
             )
         };
+        if deliver_accessibility {
+            let platform_ptr = platform as *const MacPlatform as *mut c_void;
+            // SAFETY: platform is registered with AppKit before did_finish_launching fires.
+            unsafe {
+                DispatchQueue::main().exec_async_f(platform_ptr, deliver_accessibility_display);
+            }
+        }
         if let Some(callback) = callback {
             callback();
         }
