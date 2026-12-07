@@ -423,17 +423,23 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     let nx = local.x / half_size.x;
     let ly = local.y;
 
-    // Drop shadow fading smoothly inside the glass bounds margin.
-    let v_fade = smoothstep(-0.1, 0.9, ny) * 0.92 + 0.08;
-    let outside = mix(smoothstep(-4.0, 14.0, dist), 1.0, shadow_flush);
-    let near_sh = 1.0 - smoothstep(-6.0, shadow_soft, glass_shape(local - vec2<f32>(0.0, shadow_offset), half_size, corners, glass));
-    let far_sh = 1.0 - smoothstep(-10.0, shadow_soft * 1.5, glass_shape(local - vec2<f32>(0.0, shadow_offset * 1.6), half_size, corners, glass));
-    let local_in_bounds = input.position.xy - glass.bounds.origin;
-    let edge_margin = min(
-        min(local_in_bounds.x, local_in_bounds.y),
-        min(glass.bounds.size.x - local_in_bounds.x, glass.bounds.size.y - local_in_bounds.y),
-    );
-    let sh = clamp((near_sh + far_sh) * shadow_amount * v_fade * outside, 0.0, 0.85) * smoothstep(0.0, 14.0, edge_margin);
+    let mask = 1.0 - smoothstep(-aa, aa, dist);
+
+    // Drop shadow fading smoothly inside the glass bounds margin. A fully covered
+    // pixel shows only the glass, so the shadow's two shape evaluations are skipped.
+    var sh = 0.0;
+    if (mask < 1.0) {
+        let v_fade = smoothstep(-0.1, 0.9, ny) * 0.92 + 0.08;
+        let outside = mix(smoothstep(-4.0, 14.0, dist), 1.0, shadow_flush);
+        let near_sh = 1.0 - smoothstep(-6.0, shadow_soft, glass_shape(local - vec2<f32>(0.0, shadow_offset), half_size, corners, glass));
+        let far_sh = 1.0 - smoothstep(-10.0, shadow_soft * 1.5, glass_shape(local - vec2<f32>(0.0, shadow_offset * 1.6), half_size, corners, glass));
+        let local_in_bounds = input.position.xy - glass.bounds.origin;
+        let edge_margin = min(
+            min(local_in_bounds.x, local_in_bounds.y),
+            min(glass.bounds.size.x - local_in_bounds.x, glass.bounds.size.y - local_in_bounds.y),
+        );
+        sh = clamp((near_sh + far_sh) * shadow_amount * v_fade * outside, 0.0, 0.85) * smoothstep(0.0, 14.0, edge_margin);
+    }
     var outside_col = vec4<f32>(0.0, 0.0, 0.0, 1.0 - dim_f(1.0 - sh));
 
     var glow_at = 0.0;
@@ -442,18 +448,24 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         glow_at = glass.glow.w * exp(-dot(gd, gd));
     }
 
-    let mask = 1.0 - smoothstep(-aa, aa, dist);
     if (mask <= 0.0) {
         return outside_col * glass.opacity;
     }
 
     // Surface normal from bevel height field and outward perimeter normal.
     let eps = 1.25;
-    let h = bevel_height(local, bevel, half_size, corners, glass);
-    let hx_val = bevel_height(local + vec2<f32>(eps, 0.0), bevel, half_size, corners, glass);
-    let hy_val = bevel_height(local + vec2<f32>(0.0, eps), bevel, half_size, corners, glass);
-    let grad = vec2<f32>(hx_val - h, hy_val - h) / eps;
-    let normal = normalize(vec3<f32>(-grad * 42.0, 1.0));
+    // Past the bevel by more than one step, every height sample is exactly 1 (the
+    // shape field changes by at most its distance, smooth unions included), so the
+    // normal is +z and the three samples are skipped.
+    var h = 1.0;
+    var normal = vec3<f32>(0.0, 0.0, 1.0);
+    if (-dist < bevel + eps * 1.5) {
+        h = bevel_height(local, bevel, half_size, corners, glass);
+        let hx_val = bevel_height(local + vec2<f32>(eps, 0.0), bevel, half_size, corners, glass);
+        let hy_val = bevel_height(local + vec2<f32>(0.0, eps), bevel, half_size, corners, glass);
+        let grad = vec2<f32>(hx_val - h, hy_val - h) / eps;
+        normal = normalize(vec3<f32>(-grad * 42.0, 1.0));
+    }
     let depth = clamp(1.0 - h, 0.0, 1.0);
     let edge = 1.0 - smoothstep(0.0, bevel * edge_band, -dist);
     let dx = glass_shape(local + vec2<f32>(eps, 0.0), half_size, corners, glass) - dist;
@@ -611,7 +623,11 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
 
     // Surrounding mirror reflection from the live scene framebuffer.
     var rim_col = vec3<f32>(1.0);
-    if (mirror_enabled && (glass.mirror_params.x + glass.mirror_params.y) > 0.0) {
+    // Deep inside, the mirror band is empty and the rim and Fresnel terms that scale
+    // rim_col are zero, so nothing below would change the pixel.
+    let mirror_silent = rim_line == 0.0 && fresnel == 0.0 &&
+        -dist >= max(glass.mirror_params.z, 1e-3);
+    if (mirror_enabled && (glass.mirror_params.x + glass.mirror_params.y) > 0.0 && !mirror_silent) {
         let mirror_depth = max(glass.mirror_params.z, 1e-3);
         let mirror_reach = max(glass.mirror_params.w, 1e-3);
         let into = clamp(-dist / mirror_depth, 0.0, 1.0);
