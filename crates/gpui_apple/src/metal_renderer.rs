@@ -138,6 +138,7 @@ pub struct MetalRenderer {
     surfaces_pipeline_state: metal::RenderPipelineState,
     liquid_glass_pipeline_state: metal::RenderPipelineState,
     glass_backdrop_pipeline_state: metal::RenderPipelineState,
+    glass_downsample_pipeline_state: metal::RenderPipelineState,
     glass_blit_pipeline_state: metal::RenderPipelineState,
     glass_sampler: metal::SamplerState,
     /// Render target for frames with Liquid Glass when the output texture is
@@ -381,6 +382,14 @@ impl MetalRenderer {
             "fs_glass_backdrop",
             pixel_format,
         );
+        let glass_downsample_pipeline_state = build_opaque_pipeline_state(
+            &device,
+            &library,
+            "glass_downsample",
+            "glass_blit_vertex",
+            "glass_downsample_fragment",
+            pixel_format,
+        );
         let glass_blit_pipeline_state = build_opaque_pipeline_state(
             &device,
             &library,
@@ -422,6 +431,7 @@ impl MetalRenderer {
             surfaces_pipeline_state,
             liquid_glass_pipeline_state,
             glass_backdrop_pipeline_state,
+            glass_downsample_pipeline_state,
             glass_blit_pipeline_state,
             glass_sampler,
             glass_scene_texture: None,
@@ -918,6 +928,7 @@ impl MetalRenderer {
                         command_buffer,
                         texture,
                         range.start,
+                        liquid_glass[range.start].backdrop_rect,
                         liquid_glass_byte_size,
                         instance_bindings,
                     );
@@ -1025,12 +1036,16 @@ impl MetalRenderer {
         command_buffer: &metal::CommandBufferRef,
         scene_texture: &metal::TextureRef,
         first: usize,
+        rect: [f32; 4],
         liquid_glass_byte_size: u32,
         instance_bindings: &InstanceBindings,
     ) {
         let Some(backdrop) = &self.glass_backdrop_texture else {
             return;
         };
+        let mip_count = backdrop.mipmap_level_count();
+        let (active_width, active_height) =
+            glass_backdrop_active_size(rect, backdrop.width(), backdrop.height(), mip_count);
         let encoder = new_command_encoder_for_texture(
             command_buffer,
             backdrop,
@@ -1040,6 +1055,12 @@ impl MetalRenderer {
             ),
             Some(metal::MTLClearColor::new(0.0, 0.0, 0.0, 0.0)),
         );
+        encoder.set_scissor_rect(metal::MTLScissorRect {
+            x: 0,
+            y: 0,
+            width: active_width,
+            height: active_height,
+        });
         encoder.set_render_pipeline_state(&self.glass_backdrop_pipeline_state);
         encoder.set_vertex_buffer(
             1,
@@ -1060,11 +1081,42 @@ impl MetalRenderer {
             first as u64,
         );
         encoder.end_encoding();
-        let blit = command_buffer.new_blit_command_encoder();
-        if backdrop.mipmap_level_count() > 1 {
-            blit.generate_mipmaps(backdrop);
+
+        // generate_mipmaps would rebuild every level of the whole cache; only the
+        // batch's corner is ever sampled.
+        for level in 1..mip_count {
+            let source = backdrop.new_texture_view_from_slice(
+                self.pixel_format,
+                metal::MTLTextureType::D2,
+                metal::NSRange::new(level - 1, 1),
+                metal::NSRange::new(0, 1),
+            );
+            let descriptor = metal::RenderPassDescriptor::new();
+            let attachment = descriptor.color_attachments().object_at(0).unwrap();
+            attachment.set_texture(Some(backdrop));
+            attachment.set_level(level);
+            attachment.set_load_action(metal::MTLLoadAction::DontCare);
+            attachment.set_store_action(metal::MTLStoreAction::Store);
+            let encoder = command_buffer.new_render_command_encoder(descriptor);
+            encoder.set_viewport(metal::MTLViewport {
+                originX: 0.0,
+                originY: 0.0,
+                width: (backdrop.width() >> level).max(1) as f64,
+                height: (backdrop.height() >> level).max(1) as f64,
+                znear: 0.0,
+                zfar: 1.0,
+            });
+            encoder.set_scissor_rect(metal::MTLScissorRect {
+                x: 0,
+                y: 0,
+                width: active_width >> level,
+                height: active_height >> level,
+            });
+            encoder.set_render_pipeline_state(&self.glass_downsample_pipeline_state);
+            encoder.set_fragment_texture(0, Some(&source));
+            encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+            encoder.end_encoding();
         }
-        blit.end_encoding();
     }
 
     fn draw_liquid_glass(
@@ -1722,6 +1774,25 @@ fn build_premultiplied_pipeline_state(
 }
 
 /// Overwrites the target, for copying the offscreen glass frame to the drawable.
+/// The corner of the backdrop cache one batch can sample, in mip 0 pixels.
+///
+/// The rect plus one texel of the top mip, rounded to a whole top-mip texel, so every
+/// level halves it exactly and holds each texel a clamped sample reads.
+fn glass_backdrop_active_size(
+    rect: [f32; 4],
+    width: u64,
+    height: u64,
+    mip_count: u64,
+) -> (u64, u64) {
+    let step = 1 << mip_count.saturating_sub(1);
+    let active = |extent: f32, limit: u64| {
+        (extent.max(0.0).ceil() as u64 + step)
+            .next_multiple_of(step)
+            .min(limit)
+    };
+    (active(rect[2], width), active(rect[3], height))
+}
+
 fn build_opaque_pipeline_state(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,

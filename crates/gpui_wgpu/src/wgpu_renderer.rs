@@ -2086,6 +2086,7 @@ impl WgpuRenderer {
                             &mut encoder,
                             &instance_bindings.liquid_glass,
                             range.start as u32,
+                            liquid_glass[range.start].backdrop_rect,
                         );
 
                         pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2150,6 +2151,7 @@ impl WgpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         instances: &InstanceBinding,
         first: u32,
+        rect: [f32; 4],
     ) {
         let resources = self.resources();
         let Some(glass) = resources.glass_resources.as_ref() else {
@@ -2161,6 +2163,17 @@ impl WgpuRenderer {
         let Some(pipeline) = resources.pipelines.glass_backdrop.as_ref() else {
             return;
         };
+        // Only the batch's corner of each mip is ever sampled, so a small batch after a
+        // large one does not rebuild the whole cache. The corner is the rect plus one
+        // top-mip texel, rounded to whole top-mip texels so every level halves it exactly.
+        let step = 1u32 << (backdrop.mip_count - 1);
+        let active = |extent: f32, limit: u32| {
+            (extent.max(0.0).ceil() as u32 + step)
+                .next_multiple_of(step)
+                .min(limit)
+        };
+        let active_width = active(rect[2], backdrop.width);
+        let active_height = active(rect[3], backdrop.height);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("glass_backdrop_extend"),
@@ -2175,6 +2188,7 @@ impl WgpuRenderer {
                 })],
                 ..Default::default()
             });
+            pass.set_scissor_rect(0, 0, active_width, active_height);
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &resources.globals_bind_group, &[]);
             pass.set_bind_group(1, &instances.bind_group, &[]);
@@ -2198,6 +2212,7 @@ impl WgpuRenderer {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
+            pass.set_scissor_rect(0, 0, active_width >> mip, active_height >> mip);
             pass.set_pipeline(&resources.pipelines.glass_blit);
             pass.set_bind_group(0, &backdrop.mip_source_bind_groups[mip - 1], &[]);
             pass.draw(0..3, 0..1);

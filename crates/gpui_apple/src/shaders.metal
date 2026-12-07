@@ -1297,3 +1297,11 @@ fragment float4 glass_blit_fragment(GlassBlitVarying input [[stage_in]],
                                     texture2d<float> scene [[texture(0)]]) {
   return scene.read(uint2(input.position.xy));
 }
+
+// Averages a 2x2 block of the next larger mip, as generate_mipmaps does.
+fragment float4 glass_downsample_fragment(GlassBlitVarying input [[stage_in]],
+                                          texture2d<float> source [[texture(0)]]) {
+  uint2 p = uint2(input.position.xy) * 2;
+  return 0.25 * (source.read(p) + source.read(p + uint2(1, 0)) +
+                 source.read(p + uint2(0, 1)) + source.read(p + uint2(1, 1)));
+}
