@@ -1497,16 +1497,20 @@ impl WgpuRenderer {
         let Some(glass) = resources.glass_resources.as_ref() else {
             return;
         };
-        let round_up = |value: u32, limit: u32| {
+        // Not clamped to the viewport: a multiple of the granularity halves exactly
+        // down every mip, so the mip texel grid, and with it the blurred result, does
+        // not depend on how large the cached texture happens to be.
+        let max_dimension = resources.device.limits().max_texture_dimension_2d
+            / GLASS_BACKDROP_GRANULARITY
+            * GLASS_BACKDROP_GRANULARITY;
+        let round_up = |value: u32| {
             value
                 .max(1)
                 .next_multiple_of(GLASS_BACKDROP_GRANULARITY)
-                .min(limit)
+                .min(max_dimension)
         };
-        let width =
-            round_up(min_width, glass.width).max(glass.backdrop.as_ref().map_or(0, |b| b.width));
-        let height =
-            round_up(min_height, glass.height).max(glass.backdrop.as_ref().map_or(0, |b| b.height));
+        let width = round_up(min_width).max(glass.backdrop.as_ref().map_or(0, |b| b.width));
+        let height = round_up(min_height).max(glass.backdrop.as_ref().map_or(0, |b| b.height));
         if glass
             .backdrop
             .as_ref()
@@ -3111,6 +3115,67 @@ mod tests {
             std::fs::create_dir_all(parent).ok();
         }
         std::fs::write(path, png).expect("write verification PNG");
+    }
+
+    #[test]
+    fn liquid_glass_does_not_depend_on_cached_backdrop_size() {
+        let context = WgpuContext::new_offscreen().expect("offscreen context");
+        // An odd viewport would give a viewport-clamped backdrop odd dimensions.
+        let dimensions = Size {
+            width: DevicePixels(513),
+            height: DevicePixels(257),
+        };
+        let mask = full_mask(513.0, 257.0);
+        let scene = |lens: Bounds<ScaledPixels>| {
+            let mut scene = Scene::default();
+            for column in 0..33 {
+                let hex = if column % 2 == 0 { 0xe63946 } else { 0x1d3557 };
+                scene.insert_primitive(solid_quad(
+                    column as f32 * 16.0,
+                    0.0,
+                    16.0,
+                    257.0,
+                    hex,
+                    mask,
+                ));
+            }
+            scene.insert_primitive(LiquidGlass {
+                bounds: lens,
+                body_bounds: lens,
+                content_mask: mask,
+                corner_radii: Corners::all(ScaledPixels(20.0)),
+                field_radii: Corners::all(ScaledPixels(20.0)),
+                ..Default::default()
+            });
+            scene.finish();
+            scene
+        };
+        let edge_lens = scene(Bounds::new(
+            point(ScaledPixels(453.0), ScaledPixels(40.0)),
+            size(ScaledPixels(60.0), ScaledPixels(120.0)),
+        ));
+        let render = |renderer: &mut WgpuRenderer, scene: &Scene| {
+            let mut pixels = vec![0; 513 * 257 * 4];
+            renderer
+                .render_to_pixels(scene, dimensions, &mut pixels)
+                .expect("glass pixels");
+            pixels
+        };
+
+        let mut fresh = WgpuRenderer::new_offscreen(&context, dimensions).expect("renderer");
+        let expected = render(&mut fresh, &edge_lens);
+        // A full-viewport lens first grows the cached backdrop to its largest size.
+        let mut cached = WgpuRenderer::new_offscreen(&context, dimensions).expect("renderer");
+        render(&mut cached, &scene(mask.bounds));
+        let actual = render(&mut cached, &edge_lens);
+
+        let worst = expected
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 1, "cached backdrop changed the lens by {worst}");
     }
 
     #[test]

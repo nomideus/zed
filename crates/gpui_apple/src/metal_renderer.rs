@@ -42,6 +42,8 @@ const LIQUID_GLASS_SOURCE_FILE: &str =
 /// reallocate every frame.
 const GLASS_BACKDROP_GRANULARITY: u64 = 64;
 const GLASS_BACKDROP_MAX_MIPS: u64 = 7;
+/// The 2D texture limit of every Mac GPU family, a multiple of the granularity.
+const GLASS_BACKDROP_MAX_DIMENSION: u64 = 16384;
 // Use 4x MSAA, all devices support it.
 // https://developer.apple.com/documentation/metal/mtldevice/1433355-supportstexturesamplecount
 const PATH_SAMPLE_COUNT: u32 = 4;
@@ -832,7 +834,7 @@ impl MetalRenderer {
             let (width, height) = liquid_glass.iter().fold((0.0f32, 0.0f32), |(w, h), g| {
                 (w.max(g.backdrop_rect[2]), h.max(g.backdrop_rect[3]))
             });
-            self.ensure_glass_backdrop_texture(width as u64, height as u64, viewport_size);
+            self.ensure_glass_backdrop_texture(width as u64, height as u64);
         }
         let texture: &metal::TextureRef = glass_scene_texture.as_deref().unwrap_or(output_texture);
 
@@ -980,25 +982,21 @@ impl MetalRenderer {
     }
 
     /// Grows the backdrop texture so it holds every batch region of this frame.
-    fn ensure_glass_backdrop_texture(
-        &mut self,
-        min_width: u64,
-        min_height: u64,
-        viewport_size: Size<DevicePixels>,
-    ) {
-        let round_up = |value: u64, limit: i32| {
+    fn ensure_glass_backdrop_texture(&mut self, min_width: u64, min_height: u64) {
+        // Not clamped to the viewport: a multiple of the granularity halves exactly
+        // down every mip, so the mip texel grid, and with it the blurred result, does
+        // not depend on how large the cached texture happens to be.
+        let round_up = |value: u64| {
             value
                 .max(1)
                 .next_multiple_of(GLASS_BACKDROP_GRANULARITY)
-                .min(limit.max(1) as u64)
+                .min(GLASS_BACKDROP_MAX_DIMENSION)
         };
         // Keep both dimensions of the current texture, as the wgpu renderer does,
         // so batches that alternate wide and tall regions do not reallocate.
         let existing = self.glass_backdrop_texture.as_ref();
-        let width =
-            round_up(min_width, viewport_size.width.0).max(existing.map_or(0, |t| t.width()));
-        let height =
-            round_up(min_height, viewport_size.height.0).max(existing.map_or(0, |t| t.height()));
+        let width = round_up(min_width).max(existing.map_or(0, |t| t.width()));
+        let height = round_up(min_height).max(existing.map_or(0, |t| t.height()));
         if self
             .glass_backdrop_texture
             .as_ref()
