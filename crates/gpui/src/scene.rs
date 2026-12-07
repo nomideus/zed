@@ -232,8 +232,13 @@ impl Scene {
                 .intersect(&viewport);
             let x0 = region.origin.x.0.floor().max(0.0);
             let y0 = region.origin.y.0.floor().max(0.0);
-            let x1 = (region.origin.x.0 + region.size.width.0).ceil();
-            let y1 = (region.origin.y.0 + region.size.height.0).ceil();
+            // Rounding in origin + size can land just past the viewport edge.
+            let x1 = (region.origin.x.0 + region.size.width.0)
+                .ceil()
+                .min(viewport_width as f32);
+            let y1 = (region.origin.y.0 + region.size.height.0)
+                .ceil()
+                .min(viewport_height as f32);
             let rect = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
             for glass in &mut instances[range] {
                 glass.backdrop_rect = rect;

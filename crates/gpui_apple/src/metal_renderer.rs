@@ -978,8 +978,13 @@ impl MetalRenderer {
                 .next_multiple_of(GLASS_BACKDROP_GRANULARITY)
                 .min(limit.max(1) as u64)
         };
-        let width = round_up(min_width, viewport_size.width.0);
-        let height = round_up(min_height, viewport_size.height.0);
+        // Keep both dimensions of the current texture, as the wgpu renderer does,
+        // so batches that alternate wide and tall regions do not reallocate.
+        let existing = self.glass_backdrop_texture.as_ref();
+        let width =
+            round_up(min_width, viewport_size.width.0).max(existing.map_or(0, |t| t.width()));
+        let height =
+            round_up(min_height, viewport_size.height.0).max(existing.map_or(0, |t| t.height()));
         if self
             .glass_backdrop_texture
             .as_ref()
