@@ -92,6 +92,8 @@ const FLAG_NEAR_SIBLING_SHIFT: u32 = 6u;
 const BEND_EDGE: u32 = 0u;
 const BEND_RADIAL: u32 = 1u;
 const BEND_BEZEL: u32 = 2u;
+const BEND_GATHER: u32 = 3u;
+const BEND_WAVE: u32 = 4u;
 
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
@@ -393,6 +395,61 @@ fn frost_lod(sigma: f32, unit: f32) -> f32 {
     return 0.5 * log2(1.0 + sigma_px * sigma_px / 1.21918);
 }
 
+fn wave_hash21(p: vec2<f32>) -> f32 {
+    var q = fract(p * vec2<f32>(123.34, 456.21));
+    q += dot(q, q + vec2<f32>(45.32));
+    return fract(q.x * q.y);
+}
+
+fn wave_sparkles(
+    local: vec2<f32>,
+    n: vec2<f32>,
+    sd: f32,
+    band_w: f32,
+    t: f32,
+    c0: vec3<f32>,
+    c1: vec3<f32>,
+    c2: vec3<f32>,
+    c3: vec3<f32>,
+) -> vec4<f32> {
+    let band_u = sd / max(band_w * 0.55, 1.0);
+    let band_env = exp(-(band_u * band_u));
+    if (band_env < 0.02) {
+        return vec4<f32>(0.0);
+    }
+    var accum_rgb = vec3<f32>(0.0);
+    var accum_a = 0.0;
+    let tang = vec2<f32>(-n.y, n.x);
+    for (var layer = 0u; layer < 2u; layer += 1u) {
+        let scale = select(28.0, 44.0, layer == 1u);
+        let drift = tang * (t * select(18.0, -24.0, layer == 1u)) - n * (t * select(12.0, 18.0, layer == 1u));
+        let grid_uv = (local + drift + vec2<f32>(f32(layer) * 71.3, f32(layer) * 37.9)) / scale;
+        let cell = floor(grid_uv);
+        let f = fract(grid_uv) - vec2<f32>(0.5);
+        let rnd = wave_hash21(cell + vec2<f32>(f32(layer) * 19.0));
+        if (rnd > 0.62) {
+            let jitter = vec2<f32>(
+                wave_hash21(cell + vec2<f32>(3.1, 7.7)) - 0.5,
+                wave_hash21(cell + vec2<f32>(9.4, 2.3)) - 0.5,
+            ) * 0.52;
+            let d = length(f - jitter);
+            let r = mix(0.08, 0.22, wave_hash21(cell + vec2<f32>(11.0, 5.0)));
+            let bokeh = smoothstep(r, r * 0.15, d);
+            let pulse = 0.55 + 0.45 * sin(t * 6.5 + rnd * 28.0);
+            let w = bokeh * pulse * band_env * (0.45 + 0.55 * rnd);
+            let hue_t = fract(rnd * 3.7 + t * 0.25);
+            let col = mix(
+                mix(c0, c1, smoothstep(0.0, 0.35, hue_t)),
+                mix(c2, c3, smoothstep(0.5, 1.0, hue_t)),
+                smoothstep(0.35, 0.75, hue_t),
+            );
+            accum_rgb += mix(col, vec3<f32>(1.0), 0.35) * w;
+            accum_a += w;
+        }
+    }
+    return vec4<f32>(accum_rgb, clamp(accum_a, 0.0, 1.0));
+}
+
 fn radial_ratio(d: f32, half_size: vec2<f32>, edge_band: f32, bevel: f32, css_px: f32) -> f32 {
     let raw_depth = min(half_size.x, half_size.y) * edge_band / 0.35;
     let depth = max(min(raw_depth, max(bevel * 2.2, 36.0 * css_px)), 1e-3);
@@ -522,9 +579,148 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
 
     let glow = b_liquid_glass[gid].glow;
     var glow_at = 0.0;
-    if (glow.w > 0.0) {
+    if (glow.w > 0.0 && bend_mode != BEND_GATHER && bend_mode != BEND_WAVE) {
         let gd = (local - glow.xy) / max(glow.z, 1.0);
         glow_at = glow.w * exp(-dot(gd, gd));
+    }
+
+    if (textured && bend_mode == BEND_GATHER) {
+        let origin = glow.xy;
+        let span = max(glow.z, 320.0);
+        let gather_amt = clamp(bezel_params.x, 0.0, 1.5);
+        let ripple_radius = max(bezel_params.y, 0.0);
+        let ripple_amp = clamp(bezel_params.z, 0.0, 1.5);
+        let split_px = max(bezel_params.w, 0.0);
+        let wave_band = max(refraction_a.x, 8.0);
+        let crest_push = refraction_a.y;
+        let trough_pull = refraction_a.z;
+        let haze_amt = max(refraction_a.w, 0.0);
+
+        let d = local - origin;
+        let d_len = length(d);
+        let dir_o = select(vec2<f32>(1.0, 0.0), d / max(d_len, 1e-4), d_len > 1e-3);
+
+        // Inward pull during gather + expanding crest and trailing trough ripple.
+        let gather_move = dir_o * (gather_amt * 0.11 * d_len * exp(-d_len / (0.42 * span)));
+        let u = (d_len - ripple_radius) / wave_band;
+        let crest = exp(-0.5 * u * u);
+        let u2 = u + 2.6;
+        let trough = exp(-0.5 * u2 * u2);
+        let wave_move = -dir_o * ((crest * crest_push - trough * trough_pull) * ripple_amp * 0.72);
+        let move_px = gather_move + wave_move;
+
+        let rgb_off = dir_o * (split_px * (crest * 0.75 + trough * 0.30) * ripple_amp);
+        let wake_lod = clamp(
+            (crest * 1.45 + trough * 0.95) * ripple_amp + gather_amt * 0.7 * exp(-d_len / (0.28 * span)),
+            0.0,
+            3.2,
+        );
+        let rr = sample_backdrop(to_uv_local(local + move_px + rgb_off, body_center_px, unit, rect, wake_lod), wake_lod, surface).r;
+        let gg = sample_backdrop(to_uv_local(local + move_px, body_center_px, unit, rect, wake_lod), wake_lod, surface).g;
+        let bb = sample_backdrop(to_uv_local(local + move_px - rgb_off, body_center_px, unit, rect, wake_lod), wake_lod, surface).b;
+        var out_rgb = vec3<f32>(rr, gg, bb);
+
+        let haze_u = d_len / max(span * 0.14, 48.0);
+        let haze = haze_amt * gather_amt * exp(-(haze_u * haze_u)) * 0.22;
+        out_rgb += tint * (crest * ripple_amp * 0.14 + trough * ripple_amp * 0.05) + vec3<f32>(haze);
+
+        let alpha = clamp(
+            length(move_px) / 2.2 + crest * ripple_amp * 0.88 + trough * ripple_amp * 0.45 + haze * 2.5,
+            0.0,
+            1.0,
+        ) * effective_opacity;
+        return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0) * alpha;
+    }
+
+    if (textured && bend_mode == BEND_WAVE) {
+        let origin = glow.xy;
+        let progress = clamp(glow.z, 0.0, 1.0);
+        let t = glow.w;
+        let front_pos = bezel_params.x;
+        let band_w = max(bezel_params.y, 24.0);
+        let wave_refract = bezel_params.z;
+        let wave_disp = max(bezel_params.w, 0.0);
+        let dir_code = refraction_d.x;
+
+        var n = vec2<f32>(0.0, 1.0);
+        var sd = 0.0;
+        var along = 0.0;
+        if (dir_code < 0.5) {
+            let rel = local - origin;
+            let dist_o = length(rel);
+            let ang = atan2(rel.y, rel.x);
+            n = select(vec2<f32>(1.0, 0.0), rel / max(dist_o, 1e-4), dist_o > 1e-3);
+            let undulate = sin(ang * 5.0 + t * 2.8) * 14.0 + sin(ang * 3.0 - t * 2.1) * 9.0;
+            sd = dist_o - (front_pos + undulate);
+            along = ang * max(front_pos, 120.0) * 0.5;
+        } else if (dir_code < 1.5) {
+            // Top -> Bottom
+            let perp = local.x;
+            let undulate = sin(perp * 0.014 + t * 2.8) * 14.0 + sin(perp * 0.008 - t * 1.9) * 9.0;
+            let axis_pos = local.y + half_size.y;
+            n = vec2<f32>(0.0, 1.0);
+            sd = axis_pos - (front_pos + undulate);
+            along = perp;
+        } else if (dir_code < 2.5) {
+            // Bottom -> Top
+            let perp = local.x;
+            let undulate = sin(perp * 0.014 + t * 2.8) * 14.0 + sin(perp * 0.008 - t * 1.9) * 9.0;
+            let axis_pos = half_size.y - local.y;
+            n = vec2<f32>(0.0, -1.0);
+            sd = axis_pos - (front_pos + undulate);
+            along = perp;
+        } else if (dir_code < 3.5) {
+            // Left -> Right
+            let perp = local.y;
+            let undulate = sin(perp * 0.014 + t * 2.8) * 14.0 + sin(perp * 0.008 - t * 1.9) * 9.0;
+            let axis_pos = local.x + half_size.x;
+            n = vec2<f32>(1.0, 0.0);
+            sd = axis_pos - (front_pos + undulate);
+            along = perp;
+        } else {
+            // Right -> Left
+            let perp = local.y;
+            let undulate = sin(perp * 0.014 + t * 2.8) * 14.0 + sin(perp * 0.008 - t * 1.9) * 9.0;
+            let axis_pos = half_size.x - local.x;
+            n = vec2<f32>(-1.0, 0.0);
+            sd = axis_pos - (front_pos + undulate);
+            along = perp;
+        }
+
+        let env = smoothstep(0.0, 0.07, progress) * (1.0 - smoothstep(0.84, 1.0, progress));
+        let u = sd / max(band_w * 0.45, 1.0);
+        let crest = exp(-0.5 * u * u);
+        let u2 = u + 2.15;
+        let trough = exp(-0.5 * u2 * u2);
+
+        let wave_move = -n * ((crest * wave_refract * 0.26 - trough * wave_refract * 0.10) * env);
+        let split_vec = n * ((crest * 0.65 + trough * 0.25) * wave_disp * 3.6 * env);
+        let wake_lod = clamp((crest * 1.15 + trough * 0.70) * env, 0.0, 2.4);
+
+        let c0 = b_liquid_glass[gid].tint_color.rgb;
+        let c1 = b_liquid_glass[gid].border_color.rgb;
+        let c2 = b_liquid_glass[gid].outline_color.rgb;
+        let c3 = b_liquid_glass[gid].surface_color.rgb;
+        let ph = fract(along * 0.002 + t * 0.35);
+        let halo_col = mix(
+            mix(c0, c1, smoothstep(0.0, 0.35, ph)),
+            mix(c2, c3, smoothstep(0.55, 1.0, ph)),
+            smoothstep(0.3, 0.72, ph),
+        );
+
+        let rr = sample_backdrop(to_uv_local(local + wave_move + split_vec, body_center_px, unit, rect, wake_lod), wake_lod, surface).r;
+        let gg = sample_backdrop(to_uv_local(local + wave_move, body_center_px, unit, rect, wake_lod), wake_lod, surface).g;
+        let bb = sample_backdrop(to_uv_local(local + wave_move - split_vec, body_center_px, unit, rect, wake_lod), wake_lod, surface).b;
+        var out_rgb = vec3<f32>(rr, gg, bb);
+
+        let rim_glow = crest * env * (0.14 + 0.06 * abs(sin(along * 0.015 + t * 2.0)));
+        out_rgb += halo_col * rim_glow + vec3<f32>(crest * env * 0.07);
+
+        let sp = wave_sparkles(local, n, sd, band_w, t, c0, c1, c2, c3);
+        out_rgb += sp.rgb * env * 0.52;
+
+        let alpha = clamp(smoothstep(0.05, 0.55, crest) * 0.96 + trough * 0.34 + sp.a * 0.65, 0.0, 1.0) * env * effective_opacity;
+        return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0) * alpha;
     }
 
     let rim_w = max(metrics.y * 1.1, 1.0) * u_rim_width;

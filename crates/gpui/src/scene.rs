@@ -1343,6 +1343,10 @@ pub enum LiquidGlassBendMode {
     Radial = 1,
     /// Rounded bezel refraction profile.
     Bezel = 2,
+    /// Full-field inward gather & expanding crest/trough arrival ripple.
+    Gather = 3,
+    /// Full-field organic undulating wave crest with chromatic halo & shimmer particles.
+    Wave = 4,
 }
 
 /// Bitmask flags controlling optical behavior on [`LiquidGlass`].
@@ -1461,6 +1465,10 @@ impl LiquidGlass {
     pub const BEND_RADIAL: u32 = LiquidGlassBendMode::Radial as u32;
     /// Rounded bezel refraction mode (`2`).
     pub const BEND_BEZEL: u32 = LiquidGlassBendMode::Bezel as u32;
+    /// Gather-inward pull + expanding crest/trough ripple (`3`).
+    pub const BEND_GATHER: u32 = LiquidGlassBendMode::Gather as u32;
+    /// Organic undulating sweep wave crest + particle halo (`4`).
+    pub const BEND_WAVE: u32 = LiquidGlassBendMode::Wave as u32;
 
     /// Sample and refract the backdrop texture (`clear` material).
     pub const FLAG_TEXTURED: u32 = LiquidGlassFlags::TEXTURED;
@@ -1556,6 +1564,11 @@ impl LiquidGlass {
                     .max(1.0)
                     .log2();
                 max_lod = max_lod.max(spread);
+            }
+            if self.bend_mode == Self::BEND_GATHER {
+                max_lod = max_lod.max(3.5);
+            } else if self.bend_mode == Self::BEND_WAVE {
+                max_lod = max_lod.max(4.0);
             }
         }
         if !max_lod.is_finite() {
