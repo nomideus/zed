@@ -4794,8 +4794,14 @@ impl Window {
     /// backdrop snapshot.
     ///
     /// Primitives painted before this group are fenced into earlier draw orders so they
-    /// appear in the snapshot; glass primitives painted inside `f` share that snapshot and
-    /// do not refract each other. Nested groups and deferred overlays start fresh groups.
+    /// appear in the snapshot. Glass painted inside `f` shares that snapshot and does not
+    /// see sibling lenses, but a lens over something drawn after the snapshot, such as a
+    /// control nested on a card, takes a new one. Nested groups and deferred overlays
+    /// start fresh groups.
+    ///
+    /// The fence covers the whole viewport because a lens samples beyond its own bounds,
+    /// and the reach of the lenses inside `f` is not known until they paint. A smaller
+    /// fence would let an earlier primitive outside it sort after the snapshot.
     pub fn with_liquid_glass_group<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.invalidator.debug_assert_paint();
         let barrier = Bounds::new(

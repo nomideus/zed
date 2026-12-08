@@ -485,7 +485,8 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         if (frost_blur > 0.0) {
             let sigma = frost_blur * mix(1.0, frost_edge, safe_pow(ratio, 1.3));
             let flod = frost_lod(sigma, unit);
-            let frost = sample_bent(local, b, split, flod, body_center_px, unit, surface, rect);
+            // Frost never split colour before the mip pyramid; keep dispersion on the sharp layer.
+            let frost = sample_bent(local, b, 0.0, flod, body_center_px, unit, surface, rect);
             if (frost_mix < 1.0) {
                 let sharp = sample_bent(local, b, split, sharp_lod, body_center_px, unit, surface, rect);
                 glass_rgb = mix(sharp, frost, frost_mix);
@@ -515,7 +516,7 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         if (frost_blur > 0.0) {
             let sigma = frost_blur * mix(1.0, frost_edge, safe_pow(bend_edge, 1.3));
             let flod = frost_lod(sigma, unit);
-            let frost = sample_bent(magnified, bend, split, flod, body_center_px, unit, surface, rect);
+            let frost = sample_bent(magnified, bend, 0.0, flod, body_center_px, unit, surface, rect);
             if (frost_mix < 1.0) {
                 glass_rgb = mix(
                     sample_bent(magnified, bend, split, lod, body_center_px, unit, surface, rect),

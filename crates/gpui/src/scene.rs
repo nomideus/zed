@@ -93,7 +93,7 @@ impl Scene {
     /// Starts an explicit Liquid Glass backdrop snapshot group covering `bounds`.
     ///
     /// Inserts an order barrier so primitives painted before this call sort strictly ahead
-    /// of glass lenses inside the group, letting all descendant lenses share one snapshot.
+    /// of glass lenses inside the group, letting descendant lenses share one snapshot.
     pub fn push_liquid_glass_group(&mut self, bounds: Bounds<ScaledPixels>) -> u32 {
         if !bounds.is_empty() {
             self.primitive_bounds.insert(bounds);
@@ -286,6 +286,11 @@ impl Scene {
         );
 
         let mut dirty_rects: Vec<Bounds<ScaledPixels>> = Vec::new();
+        // Same draws as `dirty_rects`, but a lens contributes only its body. An explicit
+        // group ignores what its siblings' samples could reach; it splits only where
+        // something already drawn after the snapshot sits under a lens body, such as a
+        // control nested on a card. Shadow margins of adjacent siblings never split it.
+        let mut covered_rects: Vec<Bounds<ScaledPixels>> = Vec::new();
         let mut active_explicit_group: u32 = 0;
         let mut group_regions: Vec<Bounds<ScaledPixels>> = Vec::new();
         let mut assignments: Vec<(Range<usize>, usize)> = Vec::new();
@@ -310,10 +315,17 @@ impl Scene {
                         .unwrap_or(1);
 
                     let reuse_idx = if batch_backdrop_group != 0 {
-                        groups
-                            .len()
-                            .checked_sub(1)
-                            .filter(|_| active_explicit_group == batch_backdrop_group)
+                        let batch_bodies = instances[range.clone()]
+                            .iter()
+                            .map(|glass| glass.body_bounds.intersect(&glass.content_mask.bounds))
+                            .filter(|body| !body.is_empty())
+                            .collect::<Vec<_>>();
+                        groups.len().checked_sub(1).filter(|_| {
+                            active_explicit_group == batch_backdrop_group
+                                && !covered_rects.iter().any(|covered| {
+                                    batch_bodies.iter().any(|body| covered.intersects(body))
+                                })
+                        })
                     } else {
                         groups.len().checked_sub(1).filter(|_| {
                             !dirty_rects
@@ -338,6 +350,7 @@ impl Scene {
                         });
                         group_regions.push(batch_sample_bounds);
                         dirty_rects.clear();
+                        covered_rects.clear();
                         active_explicit_group = batch_backdrop_group;
                         idx
                     };
@@ -347,6 +360,10 @@ impl Scene {
                         let clipped = glass.bounds.intersect(&glass.content_mask.bounds);
                         if !clipped.is_empty() {
                             dirty_rects.push(clipped);
+                        }
+                        let body = glass.body_bounds.intersect(&glass.content_mask.bounds);
+                        if !body.is_empty() {
+                            covered_rects.push(body);
                         }
                     }
                 }
@@ -396,6 +413,7 @@ impl Scene {
                     };
                     if let Some(rect) = union.filter(|b| !b.is_empty()) {
                         dirty_rects.push(rect);
+                        covered_rects.push(rect);
                     }
                 }
                 _ => {}
@@ -1349,7 +1367,8 @@ pub struct LiquidGlass {
     /// Opacity applied to the whole lens, including its shadow.
     pub opacity: f32,
     /// Explicit backdrop snapshot group ID (`0` = automatic dependency detection; non-zero =
-    /// lenses with the same ID share one backdrop snapshot without refracting each other).
+    /// lenses with the same ID share one backdrop snapshot and do not see each other,
+    /// unless a lens body covers something drawn after that snapshot).
     pub backdrop_group: u32,
     /// Keeps the struct a multiple of 16 bytes without implicit padding.
     pub _padding: [u32; 2],
@@ -1711,12 +1730,14 @@ mod tests {
         let op_start = scene.len();
         let group_a = scene.push_liquid_glass_group(viewport_barrier);
         assert_ne!(group_a, 0);
-        // Adjacent siblings (only 12px apart, well inside conservative sample reach) +
-        // intervening text/label quad + nested overlapping control over card 0.
+        // Card 0, a label on it, a control nested on card 0 and the label, and a sibling
+        // card 12px away whose shadow margin overlaps card 0's bounds.
         scene.insert_primitive(make_glass(20.0, 20.0, 240.0, 140.0));
         scene.insert_primitive(quad(36.0, 36.0, 120.0, 24.0));
         scene.insert_primitive(make_glass(40.0, 44.0, 80.0, 32.0));
-        scene.insert_primitive(make_glass(272.0, 20.0, 240.0, 140.0));
+        let mut sibling = make_glass(272.0, 20.0, 240.0, 140.0);
+        sibling.bounds = sibling.body_bounds.dilate(ScaledPixels(24.0));
+        scene.insert_primitive(sibling);
         scene.pop_liquid_glass_group(viewport_barrier);
         let op_end = scene.len();
 
@@ -1738,13 +1759,15 @@ mod tests {
         assert_eq!(bg_quads_before_first_glass, 2);
 
         scene.plan_liquid_glass_batches(1200, 800, &mut instances, &mut groups);
-        assert_eq!(
-            groups.len(),
-            1,
-            "adjacent & nested lenses in one container must share a single snapshot"
-        );
+        // The sibling shares card 0's snapshot even though its sample reach and shadow
+        // overlap card 0. The nested control must see card 0 and its label, so it splits.
         assert_eq!(instances.len(), 3);
         assert!(instances.iter().all(|g| g.backdrop_group == group_a));
+        assert_eq!(instances[1].body_bounds, sibling.body_bounds);
+        assert_eq!(groups.len(), 2, "only the nested control takes a new snapshot");
+        assert_eq!(groups[0].first_instance, 0);
+        assert_eq!(groups[1].first_instance, 2);
+        assert_eq!(instances[0].backdrop_rect, instances[1].backdrop_rect);
 
         // Ungrouped overlay painted after pop overlapping the container splits into group 2.
         let mut with_overlay = Scene::default();
@@ -1753,13 +1776,8 @@ mod tests {
         with_overlay.insert_primitive(make_glass(50.0, 40.0, 200.0, 120.0));
         with_overlay.finish();
         with_overlay.plan_liquid_glass_batches(1200, 800, &mut instances, &mut groups);
-        assert_eq!(
-            groups.len(),
-            2,
-            "overlay after pop must take a second snapshot"
-        );
-        assert_eq!(groups[0].first_instance, 0);
-        assert_eq!(groups[1].first_instance, 3);
+        assert_eq!(groups.len(), 3, "overlay after pop must take its own snapshot");
+        assert_eq!(groups[2].first_instance, 3);
         assert_eq!(instances[3].backdrop_group, 0);
 
         // Two separate explicit containers produce two separate snapshot groups, and replay
@@ -1772,9 +1790,8 @@ mod tests {
         two_containers.pop_liquid_glass_group(viewport_barrier);
         two_containers.finish();
         two_containers.plan_liquid_glass_batches(1200, 800, &mut instances, &mut groups);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].first_instance, 0);
-        assert_eq!(groups[1].first_instance, 3);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[2].first_instance, 3);
         assert_ne!(instances[0].backdrop_group, instances[3].backdrop_group);
         assert_eq!(instances[3].backdrop_group, group_b);
     }

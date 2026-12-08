@@ -4237,7 +4237,7 @@ mod tests {
     }
 
     #[test]
-    fn liquid_glass_backdrop_group_shares_snapshot_across_adjacent_and_nested_lenses() {
+    fn liquid_glass_backdrop_group_shares_adjacent_snapshot_and_splits_for_nested_lens() {
         let context = WgpuContext::new_offscreen().expect("offscreen context");
         let dimensions = Size {
             width: DevicePixels(512),
@@ -4286,8 +4286,8 @@ mod tests {
         // Intervening bright green quad painted over card_left.
         scene.insert_primitive(solid_quad(40.0, 40.0, 160.0, 40.0, 0x22c55e, mask));
 
-        // Nested lens inside the same group over the green quad: shares group 0's snapshot,
-        // so it samples the underlying blue background rather than the green quad.
+        // Nested lens inside the same group over the green quad: something it covers was
+        // drawn after the group's snapshot, so it takes a new one and sees the green quad.
         let nested_in_group = Bounds::new(
             point(ScaledPixels(48.0), ScaledPixels(44.0)),
             size(ScaledPixels(64.0), ScaledPixels(32.0)),
@@ -4304,7 +4304,7 @@ mod tests {
 
         scene.pop_liquid_glass_group(mask.bounds);
 
-        // Ungrouped overlay painted after the group pops: splits into group 1 and sees
+        // Ungrouped overlay painted after the group pops: takes its own snapshot and sees
         // the green quad underneath it.
         let overlay_outside = Bounds::new(
             point(ScaledPixels(128.0), ScaledPixels(44.0)),
@@ -4326,9 +4326,11 @@ mod tests {
         scene.plan_liquid_glass_batches(512, 160, &mut instances, &mut groups);
         assert_eq!(
             groups.len(),
-            2,
-            "container lenses must share 1 group and post-pop overlay must take group 2"
+            3,
+            "adjacent cards share one snapshot; the nested lens and the overlay take their own"
         );
+        assert_eq!(groups[0].first_instance, 0);
+        assert_eq!(groups[1].first_instance, 2);
 
         let mut pixels = vec![0u8; 512 * 160 * 4];
         renderer
@@ -4341,8 +4343,8 @@ mod tests {
         };
         let nested_px = px_at(&pixels, 80, 60);
         assert!(
-            nested_px[2] > nested_px[1] + 40,
-            "nested lens inside group should sample shared blue backdrop, not green quad: {nested_px:?}"
+            nested_px[1] > nested_px[2] + 40,
+            "nested lens inside group should see the green quad it covers: {nested_px:?}"
         );
         let overlay_px = px_at(&pixels, 160, 60);
         assert!(
