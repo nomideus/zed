@@ -190,9 +190,9 @@ fn body_rect_grad(p: vec2<f32>, half_size: vec2<f32>, corners: vec4<f32>) -> vec
 }
 
 fn melt_sdf(a: f32, b: f32, k: f32) -> f32 {
-    let kk = max(k, 1e-3);
-    let h = clamp(0.5 + 0.5 * (a - b) / kk, 0.0, 1.0);
-    return mix(a, b, h) - kk * h * (1.0 - h);
+    let kk = max(k, 1e-3) * 1.5;
+    let h = max(kk - abs(a - b), 0.0) / kk;
+    return min(a, b) - h * h * h * kk * (1.0 / 6.0);
 }
 
 fn glass_shape(p: vec2<f32>, half_size: vec2<f32>, corners: vec4<f32>, glass_id: u32) -> f32 {
