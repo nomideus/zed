@@ -87,6 +87,7 @@ const FLAG_CURSOR_LIGHT: u32 = 4u;
 const FLAG_HAS_OUTLINE: u32 = 8u;
 const FLAG_MIRROR_ENABLED: u32 = 16u;
 const FLAG_TINTED: u32 = 32u;
+const FLAG_NEAR_SIBLING_SHIFT: u32 = 6u;
 
 const BEND_EDGE: u32 = 0u;
 const BEND_RADIAL: u32 = 1u;
@@ -146,13 +147,12 @@ fn vs_liquid_glass(
     @builtin(instance_index) instance_id: u32,
 ) -> GlassVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let glass = b_liquid_glass[instance_id];
-    let px_pos = unit_vertex * glass.bounds.size + glass.bounds.origin;
+    let px_pos = unit_vertex * b_liquid_glass[instance_id].bounds.size + b_liquid_glass[instance_id].bounds.origin;
 
     var out: GlassVarying;
     out.position = to_device_position(px_pos);
     out.glass_id = instance_id;
-    out.clip_distances = distance_from_clip_rect(px_pos, glass.content_mask);
+    out.clip_distances = distance_from_clip_rect(px_pos, b_liquid_glass[instance_id].content_mask);
     return out;
 }
 
@@ -169,34 +169,86 @@ fn body_rect_sdf(p: vec2<f32>, half_size: vec2<f32>, corners: vec4<f32>) -> f32 
     return round_rect_sdf(p, half_size, r);
 }
 
+fn grad_round_rect_sdf(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> vec2<f32> {
+    let r = min(radius, min(half_size.x, half_size.y));
+    let q = abs(p) - half_size + vec2<f32>(r);
+    let s = vec2<f32>(select(-1.0, 1.0, p.x >= 0.0), select(-1.0, 1.0, p.y >= 0.0));
+    if (q.x > 0.0 || q.y > 0.0) {
+        let m = max(q, vec2<f32>(0.0));
+        return s * (m / max(length(m), 1e-5));
+    }
+    let gx = select(0.0, 1.0, q.x >= q.y);
+    return s * vec2<f32>(gx, 1.0 - gx);
+}
+
+fn body_rect_grad(p: vec2<f32>, half_size: vec2<f32>, corners: vec4<f32>) -> vec2<f32> {
+    let left_r = select(corners.w, corners.x, p.y < 0.0);
+    let right_r = select(corners.z, corners.y, p.y < 0.0);
+    let r = select(right_r, left_r, p.x < 0.0);
+    let grad_r = min(r * 1.5, min(half_size.x, half_size.y));
+    return grad_round_rect_sdf(p, half_size, grad_r);
+}
+
 fn melt_sdf(a: f32, b: f32, k: f32) -> f32 {
     let kk = max(k, 1e-3);
     let h = clamp(0.5 + 0.5 * (a - b) / kk, 0.0, 1.0);
     return mix(a, b, h) - kk * h * (1.0 - h);
 }
 
-fn glass_shape(p: vec2<f32>, half_size: vec2<f32>, corners: vec4<f32>, glass: LiquidGlass) -> f32 {
+fn glass_shape(p: vec2<f32>, half_size: vec2<f32>, corners: vec4<f32>, glass_id: u32) -> f32 {
     var s = body_rect_sdf(p, half_size, corners);
-    let count = min(glass.near_count, 4u);
+    let count = min(b_liquid_glass[glass_id].near_count, 4u);
     for (var i: u32 = 0u; i < count; i = i + 1u) {
-        let nb = glass.near_box[i];
-        let ns = glass.near_shape[i];
+        let nb = b_liquid_glass[glass_id].near_box[i];
+        let ns = b_liquid_glass[glass_id].near_shape[i];
         let nd = round_rect_sdf(p - nb.xy, nb.zw, ns.x);
         s = melt_sdf(nd, s, ns.z);
     }
     return s;
 }
 
-fn glass_field(p: vec2<f32>, half_size: vec2<f32>, field_corners: vec4<f32>, glass: LiquidGlass) -> f32 {
+fn glass_field(p: vec2<f32>, half_size: vec2<f32>, field_corners: vec4<f32>, glass_id: u32) -> f32 {
     var f = body_rect_sdf(p, half_size, field_corners);
-    let count = min(glass.near_count, 4u);
+    let count = min(b_liquid_glass[glass_id].near_count, 4u);
     for (var i: u32 = 0u; i < count; i = i + 1u) {
-        let nb = glass.near_box[i];
-        let ns = glass.near_shape[i];
+        let nb = b_liquid_glass[glass_id].near_box[i];
+        let ns = b_liquid_glass[glass_id].near_shape[i];
         let nd = round_rect_sdf(p - nb.xy, nb.zw, ns.y);
         f = melt_sdf(nd, f, ns.z);
     }
     return f;
+}
+
+fn sibling_owner_mask(
+    p: vec2<f32>,
+    half_size: vec2<f32>,
+    corners: vec4<f32>,
+    glass_id: u32,
+    flags: u32,
+    css_px: f32,
+) -> f32 {
+    if ((flags & (15u << FLAG_NEAR_SIBLING_SHIFT)) == 0u) {
+        return 1.0;
+    }
+    let self_d = body_rect_sdf(p, half_size, corners);
+    let count = min(b_liquid_glass[glass_id].near_count, 4u);
+    let feather = max(0.75 * css_px, 1e-3);
+    var owner = 1.0;
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        if ((flags & (1u << (FLAG_NEAR_SIBLING_SHIFT + i))) == 0u) {
+            continue;
+        }
+        let nb = b_liquid_glass[glass_id].near_box[i];
+        let ns = b_liquid_glass[glass_id].near_shape[i];
+        let nd = round_rect_sdf(p - nb.xy, nb.zw, ns.x);
+        // Own this lens's half of the liquid bridge (with a small 0.75px overlap bias at the
+        // midpoint so premultiplied SrcOver never dips in alpha), while never painting inside
+        // a sibling's body or over its already-painted children.
+        let half_mask = 1.0 - smoothstep(0.0, feather, self_d - nd);
+        let outside_neighbor = smoothstep(-0.5 * css_px, 0.5 * css_px, nd);
+        owner = min(owner, min(half_mask, outside_neighbor));
+    }
+    return owner;
 }
 
 fn safe_pow(base: f32, exp_v: f32) -> f32 {
@@ -224,9 +276,9 @@ fn bevel_height(
     bevel: f32,
     half_size: vec2<f32>,
     corners: vec4<f32>,
-    glass: LiquidGlass,
+    glass_id: u32,
 ) -> f32 {
-    let d = glass_shape(p, half_size, corners, glass);
+    let d = glass_shape(p, half_size, corners, glass_id);
     let t = safe_pow(clamp(-d / max(bevel, 1e-3), 0.0, 1.0), 1.0 / 1.4);
     return sqrt(max(1.0 - (1.0 - t) * (1.0 - t), 0.0));
 }
@@ -245,17 +297,75 @@ fn sample_backdrop(uv: vec2<f32>, lod: f32, surface: vec3<f32>) -> vec3<f32> {
     return c.rgb + (1.0 - c.a) * surface;
 }
 
-fn sample_around(
-    local_design: vec2<f32>,
-    spread: f32,
-    body_center_px: vec2<f32>,
-    unit: f32,
-    surface: vec3<f32>,
-    rect: vec4<f32>,
+fn apply_glass_face(
+    rgb_in: vec3<f32>,
+    tint: vec3<f32>,
+    tint_alpha: f32,
+    frost_cover: f32,
+    tinted: bool,
+    edge: f32,
+    edge_clear: f32,
+    saturation: f32,
 ) -> vec3<f32> {
-    let lod = log2(max(spread * unit, 1.0));
-    let uv = to_uv_local(local_design, body_center_px, unit, rect, lod);
-    return sample_backdrop(uv, lod, surface);
+    var rgb = rgb_in;
+    let tint_keep = select(1.0, 1.0 - edge * edge_clear, tinted);
+    let tint_luma = dot(tint, LUMA);
+    let tint_chroma = max(tint.r, max(tint.g, tint.b)) - min(tint.r, min(tint.g, tint.b));
+    let is_chromatic = tint_chroma > 0.15;
+    let is_dark_glass = !is_chromatic && tint_luma < 0.5;
+
+    // Vibrancy boost (extra chroma retention on smoked dark glass per iOS 27 faceChroma = 1.30).
+    let eff_sat = select(saturation, saturation * 1.08, is_dark_glass);
+    if (eff_sat != 1.0) {
+        rgb = max(mix(vec3<f32>(dot(rgb, LUMA)), rgb, eff_sat), vec3<f32>(0.0));
+    }
+
+    let luma = clamp(dot(rgb, LUMA), 0.0, 1.0);
+
+    if (is_chromatic) {
+        // Luminance-preserving jewel tint (liquid_glass_widgets applyGlassColorBracketed):
+        // bright backdrop stripes shine through vividly while dark regions stay rich.
+        let dark_tint = tint * 0.42;
+        let bright_tint = mix(tint, vec3<f32>(1.0), 0.36);
+        let bracketed = mix(dark_tint, bright_tint, smoothstep(0.08, 0.92, luma));
+        let mix_w = clamp(tint_alpha * 1.15, 0.0, 0.72) * tint_keep;
+        rgb = mix(rgb, bracketed, mix_w);
+    } else if (!is_dark_glass) {
+        // Light glass (iOS 27 glassFace): clear glass stays crystal-clear; tinted/frosted
+        // lifts deep shadows smoothly toward luminous milk-glass without turning opaque.
+        let face_black = select(0.05, 0.24, tinted);
+        let face_w = clamp(tint_alpha * 0.95 + frost_cover * 0.75, 0.0, 0.72) * tint_keep;
+        if (face_w > 0.001) {
+            let target_luma = mix(face_black, 0.97, luma);
+            let lifted = clamp(rgb + vec3<f32>(target_luma - luma), vec3<f32>(0.0), vec3<f32>(1.0));
+            rgb = mix(rgb, lifted, face_w * 0.55);
+        }
+        if (tint_alpha > 0.0) {
+            let wash = select(tint_alpha * 0.75, tint_alpha * 0.90, tinted);
+            rgb = mix(rgb, tint, wash * tint_keep);
+        }
+    } else {
+        // Dark smoked glass (iOS 27 dark face): compress bright backdrop highlights softly
+        // into deep obsidian glass while keeping dark/midtone areas rich without brightening them.
+        let smoke_w = clamp(tint_alpha * 2.4 + frost_cover * 0.85, 0.0, 1.0);
+        let max_luma = mix(0.68, 0.40, smoke_w);
+        if (luma > max_luma) {
+            let compressed = max_luma + (luma - max_luma) * 0.22;
+            rgb = rgb * (compressed / max(luma, 1e-4));
+        }
+        // Gentle floor lift only for near-black backgrounds so dark pills remain distinguishable on black.
+        let dark_lift = select(0.015, 0.03, tinted) * smoothstep(0.16, 0.0, luma) * tint_keep;
+        rgb = rgb + vec3<f32>(dark_lift);
+        if (tint_alpha > 0.0) {
+            rgb = mix(rgb, tint, tint_alpha * 0.90 * tint_keep);
+        }
+    }
+
+    if (frost_cover > 0.0) {
+        let frost_mix_w = select(frost_cover * 0.48, frost_cover * 0.35, is_dark_glass);
+        rgb = mix(rgb, tint, frost_mix_w * tint_keep);
+    }
+    return rgb;
 }
 
 fn sample_bent(
@@ -283,41 +393,47 @@ fn frost_lod(sigma: f32, unit: f32) -> f32 {
     return 0.5 * log2(1.0 + sigma_px * sigma_px / 1.21918);
 }
 
-fn radial_ratio(d: f32, half_size: vec2<f32>, edge_band: f32) -> f32 {
-    let depth = max(min(half_size.x, half_size.y) * edge_band / 0.35, 1e-3);
+fn radial_ratio(d: f32, half_size: vec2<f32>, edge_band: f32, bevel: f32, css_px: f32) -> f32 {
+    let raw_depth = min(half_size.x, half_size.y) * edge_band / 0.35;
+    let depth = max(min(raw_depth, max(bevel * 2.2, 36.0 * css_px)), 1e-3);
     return clamp(1.0 - abs(d) / depth, 0.0, 1.0);
 }
 
-fn radial_bend(q: vec2<f32>, d: f32, half_size: vec2<f32>, edge_band: f32, bend_curve: f32, css_px: f32, radial: vec2<f32>) -> vec2<f32> {
-    let ratio = radial_ratio(d, half_size, edge_band);
+fn radial_bend(
+    q: vec2<f32>,
+    d: f32,
+    half_size: vec2<f32>,
+    edge_band: f32,
+    bevel: f32,
+    bend_curve: f32,
+    css_px: f32,
+    radial: vec2<f32>,
+) -> vec2<f32> {
+    let ratio = radial_ratio(d, half_size, edge_band, bevel, css_px);
     let k = safe_pow(ratio, bend_curve) * smoothstep(1.5 * css_px, -0.5 * css_px, d);
     return -q / max(length(q), 1e-4) * k * radial;
 }
 
 @fragment
 fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
-    let glass = b_liquid_glass[input.glass_id];
-    let rect = glass.backdrop_rect;
-    let unit = max(glass.metrics.x, 1e-4);
-    let css_px = glass.metrics.z;
-    let body_center_px = glass.body_bounds.origin + glass.body_bounds.size * 0.5;
-    let half_size = max(glass.body_bounds.size * 0.5 / unit, vec2<f32>(0.5));
+    let gid = input.glass_id;
+    let metrics = b_liquid_glass[gid].metrics;
+    let unit = max(metrics.x, 1e-4);
+    let css_px = metrics.z;
+    let body_bounds = b_liquid_glass[gid].body_bounds;
+    let body_center_px = body_bounds.origin + body_bounds.size * 0.5;
+    let half_size = max(body_bounds.size * 0.5 / unit, vec2<f32>(0.5));
     let local = (input.position.xy - body_center_px) / unit;
 
+    let raw_corners = b_liquid_glass[gid].corner_radii;
     let corners = vec4<f32>(
-        glass.corner_radii.top_left,
-        glass.corner_radii.top_right,
-        glass.corner_radii.bottom_right,
-        glass.corner_radii.bottom_left,
-    ) / unit;
-    let field_corners = vec4<f32>(
-        glass.field_radii.top_left,
-        glass.field_radii.top_right,
-        glass.field_radii.bottom_right,
-        glass.field_radii.bottom_left,
+        raw_corners.top_left,
+        raw_corners.top_right,
+        raw_corners.bottom_right,
+        raw_corners.bottom_left,
     ) / unit;
 
-    let dist = glass_shape(local, half_size, corners, glass);
+    let dist = glass_shape(local, half_size, corners, gid);
     // Compute derivatives in uniform control flow before any early returns.
     let aa = max(fwidth(dist), 1e-4);
 
@@ -325,49 +441,14 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let surface = glass.surface_color.rgb;
-    let tint = glass.tint_color.rgb;
-    let tint_alpha = glass.tint_color.a;
-    let bevel = max(glass.metrics.w, 2.0);
-    let band = glass.refraction_a.x;
-    let refract = glass.refraction_a.y;
-    let magnify = glass.refraction_a.z;
-    let disp = glass.refraction_a.w;
-    let blur_center = glass.refraction_b.x;
-    let blur_edge = glass.refraction_b.y;
-    let frost_cover = glass.refraction_b.z;
-    let frost_blur = glass.refraction_b.w;
-    let frost_mix = glass.refraction_c.x;
-    let frost_edge = glass.refraction_c.y;
-    let saturation = glass.refraction_c.z;
-    let bend_curve = max(glass.refraction_c.w, 0.05);
-    let edge_band = max(glass.refraction_d.x, 0.01);
-    let edge_clear = glass.refraction_d.y;
-    let strength = glass.refraction_d.z;
-    let light_mix = glass.refraction_d.w;
-
-    let u_rim = glass.lighting_a.x;
-    let u_rim_width = max(glass.lighting_a.y, 0.05);
-    let u_fresnel = glass.lighting_a.z;
-    let u_inner = glass.lighting_a.w;
-    let u_top_refl = glass.lighting_b.x;
-    let u_top_base = glass.lighting_b.y;
-    let u_caustic = glass.lighting_b.z;
-    let line_width = glass.lighting_b.w;
-
-    let shadow_amount = glass.shadow_params.x * strength;
-    let shadow_soft = max(glass.shadow_params.y, 1.0);
-    let shadow_offset = glass.shadow_params.z;
-    let outline_width = glass.shadow_params.w;
-
-    let textured = (glass.flags & FLAG_TEXTURED) != 0u;
-    let shadow_flush = select(0.0, 1.0, (glass.flags & FLAG_SHADOW_FLUSH) != 0u);
-    let has_outline = (glass.flags & FLAG_HAS_OUTLINE) != 0u && outline_width > 0.0;
-    let mirror_enabled = (glass.flags & FLAG_MIRROR_ENABLED) != 0u;
-
+    let flags = b_liquid_glass[gid].flags;
+    let owner_mask = sibling_owner_mask(local, half_size, corners, gid, flags, css_px);
+    if (owner_mask <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let strength = b_liquid_glass[gid].refraction_d.z;
     let ny = local.y / half_size.y;
     let nx = local.x / half_size.x;
-    let ly = local.y;
 
     let mask = 1.0 - smoothstep(-aa, aa, dist);
 
@@ -375,73 +456,217 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
     // pixel shows only the glass, so the shadow's two shape evaluations are skipped.
     var sh = 0.0;
     if (mask < 1.0) {
-        let v_fade = smoothstep(-0.1, 0.9, ny) * 0.92 + 0.08;
-        let outside = mix(smoothstep(-4.0, 14.0, dist), 1.0, shadow_flush);
-        let near_sh = 1.0 - smoothstep(-6.0, shadow_soft, glass_shape(local - vec2<f32>(0.0, shadow_offset), half_size, corners, glass));
-        let far_sh = 1.0 - smoothstep(-10.0, shadow_soft * 1.5, glass_shape(local - vec2<f32>(0.0, shadow_offset * 1.6), half_size, corners, glass));
-        let local_in_bounds = input.position.xy - glass.bounds.origin;
-        let edge_margin = min(
-            min(local_in_bounds.x, local_in_bounds.y),
-            min(glass.bounds.size.x - local_in_bounds.x, glass.bounds.size.y - local_in_bounds.y),
-        );
-        sh = clamp((near_sh + far_sh) * shadow_amount * v_fade * outside, 0.0, 0.85) * smoothstep(0.0, 14.0, edge_margin);
+        let shadow_params = b_liquid_glass[gid].shadow_params;
+        let shadow_amount = shadow_params.x * strength;
+        if (shadow_amount > 1e-4) {
+            let shadow_soft = max(shadow_params.y, 1.0);
+            let shadow_offset = shadow_params.z;
+            let shadow_flush = select(0.0, 1.0, (flags & FLAG_SHADOW_FLUSH) != 0u);
+            let bounds = b_liquid_glass[gid].bounds;
+            let v_fade = smoothstep(-0.1, 0.9, ny) * 0.92 + 0.08;
+            let outside = mix(smoothstep(-4.0, 14.0, dist), 1.0, shadow_flush);
+            let near_sh = 1.0 - smoothstep(-6.0, shadow_soft, glass_shape(local - vec2<f32>(0.0, shadow_offset), half_size, corners, gid));
+            let far_sh = 1.0 - smoothstep(-10.0, shadow_soft * 1.5, glass_shape(local - vec2<f32>(0.0, shadow_offset * 1.6), half_size, corners, gid));
+            let local_in_bounds = input.position.xy - bounds.origin;
+            let edge_margin = min(
+                min(local_in_bounds.x, local_in_bounds.y),
+                min(bounds.size.x - local_in_bounds.x, bounds.size.y - local_in_bounds.y),
+            );
+            sh = clamp((near_sh + far_sh) * shadow_amount * v_fade * outside, 0.0, 0.85) * smoothstep(0.0, 14.0, edge_margin);
+        }
     }
-    var outside_col = vec4<f32>(0.0, 0.0, 0.0, 1.0 - dim_f(1.0 - sh));
-
-    var glow_at = 0.0;
-    if (glass.glow.w > 0.0) {
-        let gd = (local - glass.glow.xy) / max(glass.glow.z, 1.0);
-        glow_at = glass.glow.w * exp(-dot(gd, gd));
-    }
+    let outside_col = vec4<f32>(0.0, 0.0, 0.0, 1.0 - dim_f(1.0 - sh));
+    let effective_opacity = b_liquid_glass[gid].opacity * owner_mask;
 
     if (mask <= 0.0) {
-        return outside_col * glass.opacity;
+        return outside_col * effective_opacity;
     }
 
-    // Surface normal from bevel height field and outward perimeter normal.
+    let rect = b_liquid_glass[gid].backdrop_rect;
+    let surface = b_liquid_glass[gid].surface_color.rgb;
+    let tint_color = b_liquid_glass[gid].tint_color;
+    let tint = tint_color.rgb;
+    let tint_alpha = tint_color.a;
+    let bevel = max(metrics.w, 2.0);
+    let refraction_a = b_liquid_glass[gid].refraction_a;
+    let refraction_b = b_liquid_glass[gid].refraction_b;
+    let refraction_c = b_liquid_glass[gid].refraction_c;
+    let refraction_d = b_liquid_glass[gid].refraction_d;
+    let band = refraction_a.x;
+    let refract = refraction_a.y;
+    let magnify = refraction_a.z;
+    let disp = refraction_a.w;
+    let blur_center = refraction_b.x;
+    let blur_edge = refraction_b.y;
+    let frost_cover = refraction_b.z;
+    let frost_blur = refraction_b.w;
+    let frost_mix = refraction_c.x;
+    let frost_edge = refraction_c.y;
+    let saturation = refraction_c.z;
+    let bend_curve = max(refraction_c.w, 0.05);
+    let edge_band = max(refraction_d.x, 0.01);
+    let edge_clear = refraction_d.y;
+    let light_mix = refraction_d.w;
+
+    let outline_width = b_liquid_glass[gid].shadow_params.w;
+    let line_width = b_liquid_glass[gid].lighting_b.w;
+    let u_rim_width = max(b_liquid_glass[gid].lighting_a.y, 0.05);
+    let bend_mode = b_liquid_glass[gid].bend_mode;
+    let near_count = b_liquid_glass[gid].near_count;
+    let bezel_params = b_liquid_glass[gid].bezel_params;
+    let dir_radial = b_liquid_glass[gid].dir_radial;
+
+    let textured = (flags & FLAG_TEXTURED) != 0u;
+    let has_outline = (flags & FLAG_HAS_OUTLINE) != 0u && outline_width > 0.0;
+    let tinted = (flags & FLAG_TINTED) != 0u;
+
+    let glow = b_liquid_glass[gid].glow;
+    var glow_at = 0.0;
+    if (glow.w > 0.0) {
+        let gd = (local - glow.xy) / max(glow.z, 1.0);
+        glow_at = glow.w * exp(-dot(gd, gd));
+    }
+
+    let rim_w = max(metrics.y * 1.1, 1.0) * u_rim_width;
+    let blur_shift = log2(max(unit / 2.27, 1e-3));
+    let lens_depth = max(bevel, 10.0 * css_px);
+
+    var active_band_du = max(lens_depth, max(12.0 * css_px, rim_w * 4.0));
+    if (bend_mode == BEND_BEZEL) {
+        active_band_du = max(active_band_du, bezel_params.x);
+    } else if (bend_mode == BEND_EDGE && band > 0.0) {
+        active_band_du = max(active_band_du, band);
+    }
+    let radial_active = bend_mode == BEND_RADIAL
+        && (dir_radial.z > 0.0 || dir_radial.w > 0.0)
+        && radial_ratio(dist, half_size, edge_band, bevel, css_px) > 1e-3;
+    let pointer_light = b_liquid_glass[gid].pointer_light;
+    let is_flat_interior = textured
+        && mask >= 1.0
+        && near_count == 0u
+        && -dist >= active_band_du
+        && !radial_active
+        && glow_at <= 0.0
+        && pointer_light.w <= 0.0
+        && (!has_outline || outline_width + aa < -dist)
+        && line_width + aa < -dist;
+    if (is_flat_interior) {
+        var sample_pt = local;
+        var sharp_lod = max(blur_center + blur_shift, 0.0);
+        if (bend_mode == BEND_BEZEL && bezel_params.x > 0.0) {
+            sample_pt = local / clamp(bezel_params.z, 0.25, 8.0);
+            sharp_lod = 0.0;
+        } else if (bend_mode == BEND_RADIAL) {
+            sharp_lod = max(blur_shift, 0.0);
+        } else {
+            sample_pt = local / max(magnify + 1.0, 0.25);
+        }
+        var flat_rgb = vec3<f32>(0.0);
+        if (frost_blur > 0.0) {
+            let flod = frost_lod(frost_blur, unit);
+            let frost = sample_backdrop(
+                to_uv_local(sample_pt, body_center_px, unit, rect, flod),
+                flod,
+                surface,
+            );
+            if (frost_mix < 1.0) {
+                let sharp = sample_backdrop(
+                    to_uv_local(sample_pt, body_center_px, unit, rect, sharp_lod),
+                    sharp_lod,
+                    surface,
+                );
+                flat_rgb = mix(sharp, frost, frost_mix);
+            } else {
+                flat_rgb = frost;
+            }
+        } else {
+            flat_rgb = sample_backdrop(
+                to_uv_local(sample_pt, body_center_px, unit, rect, sharp_lod),
+                sharp_lod,
+                surface,
+            );
+        }
+        flat_rgb = apply_glass_face(
+            flat_rgb,
+            tint,
+            tint_alpha,
+            frost_cover,
+            tinted,
+            0.0,
+            edge_clear,
+            saturation,
+        );
+        return vec4<f32>(clamp(flat_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0) * effective_opacity;
+    }
+
+    let raw_field_corners = b_liquid_glass[gid].field_radii;
+    let field_corners = vec4<f32>(
+        raw_field_corners.top_left,
+        raw_field_corners.top_right,
+        raw_field_corners.bottom_right,
+        raw_field_corners.bottom_left,
+    ) / unit;
+    let lighting_a = b_liquid_glass[gid].lighting_a;
+    let lighting_b = b_liquid_glass[gid].lighting_b;
+    let u_rim = lighting_a.x;
+    let u_fresnel = lighting_a.z;
+    let u_caustic = lighting_b.z;
+
+    // Surface normal from analytic rounded-rect gradient (single shape) or finite differences (cohesion).
     let eps = 1.25;
-    // Past the bevel by more than one step, every height sample is exactly 1 (the
-    // shape field changes by at most its distance, smooth unions included), so the
-    // normal is +z and the three samples are skipped.
     var h = 1.0;
     var normal = vec3<f32>(0.0, 0.0, 1.0);
-    if (-dist < bevel + eps * 1.5) {
-        h = bevel_height(local, bevel, half_size, corners, glass);
-        let hx_val = bevel_height(local + vec2<f32>(eps, 0.0), bevel, half_size, corners, glass);
-        let hy_val = bevel_height(local + vec2<f32>(0.0, eps), bevel, half_size, corners, glass);
-        let grad = vec2<f32>(hx_val - h, hy_val - h) / eps;
-        normal = normalize(vec3<f32>(-grad * 42.0, 1.0));
-    }
-    let depth = clamp(1.0 - h, 0.0, 1.0);
+    var dir = vec2<f32>(0.0, 0.0);
     let edge = 1.0 - smoothstep(0.0, bevel * edge_band, -dist);
-    let rim_w = max(glass.metrics.y * 1.1, 1.0) * u_rim_width;
-    let mirror_depth = max(glass.mirror_params.z, 1e-3);
     let needs_dir = -dist < max(
         max(bevel * 1.6, bevel + eps * 1.5),
-        max(rim_w * 3.5, max(mirror_depth, 1.5 * css_px)),
-    ) || (textured && glass.bend_mode == BEND_EDGE && band <= 0.0 && edge > 0.0);
-    var dir = vec2<f32>(0.0, 0.0);
-    if (needs_dir) {
-        let dx = glass_shape(local + vec2<f32>(eps, 0.0), half_size, corners, glass) - dist;
-        let dy = glass_shape(local + vec2<f32>(0.0, eps), half_size, corners, glass) - dist;
-        let perimeter_gradient = vec2<f32>(dx, dy);
-        dir = perimeter_gradient / max(length(perimeter_gradient), 1e-4);
-    }
+        max(rim_w * 4.0, 1.5 * css_px),
+    ) || (textured && bend_mode == BEND_EDGE && band <= 0.0 && edge > 0.0);
 
-    // A tinted body thins its tint toward the rim, so the edge still refracts.
-    let tinted = (glass.flags & FLAG_TINTED) != 0u;
+    if (near_count == 0u) {
+        if (-dist < bevel || needs_dir) {
+            dir = body_rect_grad(local, half_size, corners);
+        }
+        if (-dist < bevel) {
+            let t = safe_pow(clamp(-dist / bevel, 0.0, 1.0), 1.0 / 1.4);
+            h = sqrt(max(1.0 - (1.0 - t) * (1.0 - t), 0.0));
+            normal = normalize(vec3<f32>(-dir * (1.0 - t) / max(h, 0.08) * 1.4, 1.0));
+        }
+    } else {
+        if (-dist < bevel + eps * 1.5) {
+            h = bevel_height(local, bevel, half_size, corners, gid);
+            let hx_val = bevel_height(local + vec2<f32>(eps, 0.0), bevel, half_size, corners, gid);
+            let hy_val = bevel_height(local + vec2<f32>(0.0, eps), bevel, half_size, corners, gid);
+            let grad = vec2<f32>(hx_val - h, hy_val - h) / eps;
+            normal = normalize(vec3<f32>(-grad * 42.0, 1.0));
+        }
+        if (needs_dir) {
+            let dx = glass_shape(local + vec2<f32>(eps, 0.0), half_size, corners, gid) - dist;
+            let dy = glass_shape(local + vec2<f32>(0.0, eps), half_size, corners, gid) - dist;
+            let perimeter_gradient = vec2<f32>(dx, dy);
+            dir = perimeter_gradient / max(length(perimeter_gradient), 1e-4);
+        }
+    }
+    let depth = clamp(1.0 - h, 0.0, 1.0);
+    let rim_t = clamp(1.0 - max(-dist, 0.0) / lens_depth, 0.0, 1.0);
+    let dome_arc = 1.0 - sqrt(max(1.0 - rim_t * rim_t, 0.0));
+    let radial_dir = local / max(length(local), 1e-4);
     let tint_keep = select(1.0, 1.0 - edge * edge_clear, tinted);
-    let blur_shift = log2(max(unit / 2.27, 1e-3));
     var glass_rgb = vec3<f32>(0.0);
 
-    if (textured && glass.bend_mode == BEND_BEZEL && glass.bezel_params.x > 0.0) {
-        let fd = glass_field(local, half_size, field_corners, glass);
-        let fdx = glass_field(local + vec2<f32>(eps, 0.0), half_size, field_corners, glass) - fd;
-        let fdy = glass_field(local + vec2<f32>(0.0, eps), half_size, field_corners, glass) - fd;
-        let way = normalize(vec2<f32>(fdx, fdy) + vec2<f32>(1e-6));
-        let x = clamp(-dist / glass.bezel_params.x, 0.0, 1.0);
-        let pull = glass.bezel_params.y * (1.0 - sqrt(max((2.0 - x) * x, 0.0)));
-        let zoom = clamp(glass.bezel_params.z, 0.25, 8.0);
+    if (textured && bend_mode == BEND_BEZEL && bezel_params.x > 0.0) {
+        var way = dir;
+        if (near_count == 0u) {
+            way = body_rect_grad(local, half_size, field_corners);
+        } else {
+            let fd = glass_field(local, half_size, field_corners, gid);
+            let fdx = glass_field(local + vec2<f32>(eps, 0.0), half_size, field_corners, gid) - fd;
+            let fdy = glass_field(local + vec2<f32>(0.0, eps), half_size, field_corners, gid) - fd;
+            way = normalize(vec2<f32>(fdx, fdy) + vec2<f32>(1e-6));
+        }
+        let x = clamp(-dist / bezel_params.x, 0.0, 1.0);
+        let pull = bezel_params.y * (1.0 - sqrt(max((2.0 - x) * x, 0.0)));
+        let zoom = clamp(bezel_params.z, 0.25, 8.0);
         let base = local / zoom - way * pull;
         let spread = way * pull * (disp * 0.2);
         let split_active = dot(spread, spread) * unit * unit >= 0.04;
@@ -473,20 +698,35 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         } else {
             glass_rgb = sample_backdrop(to_uv_local(base, body_center_px, unit, rect, 0.0), 0.0, surface);
         }
-        if (saturation != 1.0) {
-            glass_rgb = max(mix(vec3<f32>(dot(glass_rgb, LUMA)), glass_rgb, saturation), vec3<f32>(0.0));
-        }
-    } else if (textured && glass.bend_mode == BEND_RADIAL && (glass.dir_radial.z > 0.0 || glass.dir_radial.w > 0.0)) {
-        let ratio = radial_ratio(dist, half_size, edge_band);
+        glass_rgb = apply_glass_face(
+            glass_rgb,
+            tint,
+            tint_alpha,
+            frost_cover,
+            tinted,
+            edge,
+            edge_clear,
+            saturation,
+        );
+    } else if (textured && bend_mode == BEND_RADIAL && (dir_radial.z > 0.0 || dir_radial.w > 0.0)) {
+        let ratio = radial_ratio(dist, half_size, edge_band, bevel, css_px);
         let sharp_lod = max(blur_shift, 0.0);
-        let rad = glass.dir_radial.zw;
-        let b = radial_bend(local, dist, half_size, edge_band, bend_curve, css_px, rad);
-        let split = disp * 0.35;
+        let rad = dir_radial.zw;
+        let b_raw = radial_bend(local, dist, half_size, edge_band, bevel, bend_curve, css_px, rad);
+        let lens_grad = normalize(dir + 0.32 * radial_dir);
+        let rim_pull = -lens_grad * min(refract * 0.65 * dome_arc, min(half_size.x, half_size.y) * 0.35);
+        let b_combined = b_raw + rim_pull;
+        let max_disp = min(half_size.x, half_size.y) * 0.45;
+        let b_len = length(b_combined);
+        let b = select(b_combined, b_combined * (max_disp / max(b_len, 1e-4)), b_len > max_disp);
+        let prism_mask = clamp(abs(nx * ny) * 2.2 + 0.35, 0.0, 1.0) * smoothstep(0.08, 0.85, dome_arc);
+        let split = disp * 0.90 * prism_mask;
         if (frost_blur > 0.0) {
             let sigma = frost_blur * mix(1.0, frost_edge, safe_pow(ratio, 1.3));
             let flod = frost_lod(sigma, unit);
-            // Frost never split colour before the mip pyramid; keep dispersion on the sharp layer.
-            let frost = sample_bent(local, b, 0.0, flod, body_center_px, unit, surface, rect);
+            let rim_flod = flod * (1.0 - 0.80 * dome_arc);
+            let rim_split = split * smoothstep(0.30, 0.90, dome_arc);
+            let frost = sample_bent(local, b, rim_split, rim_flod, body_center_px, unit, surface, rect);
             if (frost_mix < 1.0) {
                 let sharp = sample_bent(local, b, split, sharp_lod, body_center_px, unit, surface, rect);
                 glass_rgb = mix(sharp, frost, frost_mix);
@@ -496,27 +736,46 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         } else {
             glass_rgb = sample_bent(local, b, split, sharp_lod, body_center_px, unit, surface, rect);
         }
-        if (saturation != 1.0) {
-            glass_rgb = max(mix(vec3<f32>(dot(glass_rgb, LUMA)), glass_rgb, saturation), vec3<f32>(0.0));
-        }
+        glass_rgb = apply_glass_face(
+            glass_rgb,
+            tint,
+            tint_alpha,
+            frost_cover,
+            tinted,
+            edge,
+            edge_clear,
+            saturation,
+        );
     } else if (textured) {
-        var bend_edge = edge;
+        var bend_arc = dome_arc;
         var bend_dir = dir;
         if (band > 0.0) {
-            let fd = glass_field(local, half_size, field_corners, glass);
-            let fdx = glass_field(local + vec2<f32>(eps, 0.0), half_size, field_corners, glass) - fd;
-            let fdy = glass_field(local + vec2<f32>(0.0, eps), half_size, field_corners, glass) - fd;
-            bend_dir = normalize(vec2<f32>(fdx, fdy) + vec2<f32>(1e-6));
-            bend_edge = 1.0 - smoothstep(0.0, band, -fd);
+            var fd = dist;
+            if (near_count == 0u) {
+                fd = body_rect_sdf(local, half_size, field_corners);
+                bend_dir = body_rect_grad(local, half_size, field_corners);
+            } else {
+                fd = glass_field(local, half_size, field_corners, gid);
+                let fdx = glass_field(local + vec2<f32>(eps, 0.0), half_size, field_corners, gid) - fd;
+                let fdy = glass_field(local + vec2<f32>(0.0, eps), half_size, field_corners, gid) - fd;
+                bend_dir = normalize(vec2<f32>(fdx, fdy) + vec2<f32>(1e-6));
+            }
+            let bend_t = clamp(1.0 - max(-fd, 0.0) / band, 0.0, 1.0);
+            bend_arc = 1.0 - sqrt(max(1.0 - bend_t * bend_t, 0.0));
         }
         let magnified = local / max(magnify * h + 1.0, 0.25);
-        let bend = -bend_dir * refract * safe_pow(bend_edge, bend_curve);
-        let split = disp * 0.35;
-        let lod = max(mix(blur_center, blur_edge, safe_pow(bend_edge, 1.3)) + blur_shift, 0.0);
+        let lens_grad = normalize(bend_dir + 0.28 * radial_dir);
+        let bend_mag = min(refract * bend_arc, min(half_size.x, half_size.y) * 0.45);
+        let bend = -lens_grad * bend_mag;
+        let prism_mask = clamp(abs(nx * ny) * 2.2 + 0.35, 0.0, 1.0) * smoothstep(0.06, 0.85, bend_arc);
+        let split = disp * 0.95 * prism_mask;
+        let lod = max(mix(blur_center, blur_edge, safe_pow(bend_arc, 1.3)) + blur_shift, 0.0);
         if (frost_blur > 0.0) {
-            let sigma = frost_blur * mix(1.0, frost_edge, safe_pow(bend_edge, 1.3));
+            let sigma = frost_blur * mix(1.0, frost_edge, safe_pow(bend_arc, 1.3));
             let flod = frost_lod(sigma, unit);
-            let frost = sample_bent(magnified, bend, 0.0, flod, body_center_px, unit, surface, rect);
+            let rim_flod = flod * (1.0 - 0.82 * bend_arc);
+            let rim_split = split * smoothstep(0.25, 0.90, bend_arc);
+            let frost = sample_bent(magnified, bend, rim_split, rim_flod, body_center_px, unit, surface, rect);
             if (frost_mix < 1.0) {
                 glass_rgb = mix(
                     sample_bent(magnified, bend, split, lod, body_center_px, unit, surface, rect),
@@ -529,152 +788,126 @@ fn fs_liquid_glass(input: GlassVarying) -> @location(0) vec4<f32> {
         } else {
             glass_rgb = sample_bent(magnified, bend, split, lod, body_center_px, unit, surface, rect);
         }
-        if (saturation != 1.0) {
-            glass_rgb = max(mix(vec3<f32>(dot(glass_rgb, LUMA)), glass_rgb, saturation), vec3<f32>(0.0));
-        }
-        if (tint_alpha > 0.0) {
-            glass_rgb = mix(glass_rgb, tint, tint_alpha * tint_keep);
-        }
+        glass_rgb = apply_glass_face(
+            glass_rgb,
+            tint,
+            tint_alpha,
+            frost_cover,
+            tinted,
+            edge,
+            edge_clear,
+            saturation,
+        );
     } else {
-        glass_rgb = mix(surface, tint, 1.0 - edge * edge_clear);
+        glass_rgb = mix(surface, tint, tint_keep);
     }
 
-    // Top reflection shading.
-    let top = ((1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * u_top_refl * 0.6 + u_top_base);
-    let top_dim = dim_v3(vec3<f32>(1.0) - vec3<f32>(1.0, 1.0, 0.72) * top);
-    glass_rgb *= top_dim;
+    // Apple-calibrated razor-thin dual diagonal specular rim + 2.1px TIR meniscus ring.
+    let fresnel = safe_pow(clamp(1.0 - normal.z, 0.0, 1.0), 5.0);
+    let base_light = vec2<f32>(-0.70710677, -0.70710677);
+    let light_axis = normalize(mix(base_light, dir_radial.xy, light_mix * 0.72));
+    let d_lit = dot(dir, light_axis);
+    let primary_lobe = safe_pow(max(d_lit, 0.0), 2.4);
+    let echo_lobe = safe_pow(max(-d_lit, 0.0), 2.8) * 0.65;
+    let dir_lobe = primary_lobe + echo_lobe;
 
-    // Frosted resting state (used by Slider/Switch knobs at rest).
-    if (textured && frost_cover > 0.0) {
-        glass_rgb = mix(glass_rgb, tint, frost_cover * tint_keep);
+    let tint_luma = dot(tint, LUMA);
+    let tint_chroma = max(tint.r, max(tint.g, tint.b)) - min(tint.r, min(tint.g, tint.b));
+    let dark_grazing = select(0.0, 0.035, tint_luma < 0.5 && tint_chroma <= 0.15);
+
+    let inset_px = max(-dist, 0.0) / max(css_px, 1e-4);
+    let spec_inset = max(inset_px - 0.55, 0.0);
+    let rim_core = exp(-spec_inset / 0.95);
+    let rim_tail = exp(-spec_inset / 5.5);
+    let body_luma = clamp(dot(glass_rgb, LUMA), 0.0, 1.0);
+    let luma_ease = safe_pow(1.0 - body_luma * 0.62, 0.35);
+
+    // Thin 2.1px TIR meniscus depth ring just inside the lit rim.
+    let meniscus_ring = exp(-pow((inset_px - 2.1) / 1.35, 2.0));
+    let meniscus_darken = meniscus_ring * (1.0 - primary_lobe * 0.75) * 0.095 * u_rim * smoothstep(0.05, 0.65, dome_arc + 0.25);
+    glass_rgb *= (1.0 - meniscus_darken);
+
+    let press_boost = 1.0 + clamp(glow_at * 0.75 + pointer_light.w * 1.1, 0.0, 0.35);
+    let spec_weight = (dir_lobe + dark_grazing) * luma_ease * u_rim * press_boost;
+    let core_spec = spec_weight * 0.28 * rim_core
+        + fresnel * (0.12 + 0.88 * primary_lobe) * u_fresnel * 3.2 * step(0.001, u_rim);
+    let tail_spec = spec_weight * 0.045 * rim_tail;
+    let tail_color = select(
+        vec3<f32>(1.0),
+        mix(vec3<f32>(1.0), mix(tint, vec3<f32>(1.0), 0.55), 0.35),
+        tint_chroma > 0.15,
+    );
+    glass_rgb += vec3<f32>(core_spec) + tail_color * tail_spec;
+
+    // Subtle 0.5px hairline separation on light achromatic glass's unlit cross-axis.
+    let across = max(1.0 - d_lit * d_lit, 0.0);
+    let hairline_mask = 1.0 - smoothstep(0.0, 0.65, inset_px);
+    if (tint_luma >= 0.5 && tint_chroma <= 0.15) {
+        glass_rgb = max(
+            glass_rgb - vec3<f32>(0.11 * across * hairline_mask * u_rim),
+            vec3<f32>(0.0),
+        );
     }
-
-    // Inner shading inside the rim.
-    let up = clamp(-dir.y, 0.0, 1.0);
-    let right = clamp(dir.x, 0.0, 1.0);
-    let left = clamp(-dir.x, 0.0, 1.0);
-    let down = clamp(dir.y, 0.0, 1.0);
-    if (-dist < bevel * 1.6 && u_inner > 0.0) {
-        let inner_band = smoothstep(bevel * -0.19, bevel * -0.024, dist);
-        glass_rgb *= dim_f(1.0 - inner_band * (up + left * 0.6 + right * 0.3 + down * 0.15) * u_inner * 2.2);
-        let deep_band = smoothstep(bevel * -0.73, bevel * -0.13, dist);
-        glass_rgb *= dim_f(1.0 - deep_band * left * u_inner * 2.0);
-        let hx = (dist + bevel * 0.45) / (bevel * 0.26);
-        let ring = exp(-hx * hx);
-        glass_rgb *= dim_f(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * u_inner * 1.5);
-    }
-
-    // Rim light + Fresnel leaning toward cursor direction.
-    let fresnel = safe_pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0);
-    let rim_line = 1.0 - smoothstep(0.0, rim_w * 1.6, abs(dist + rim_w * 1.8));
-    let fall = exp(-(ly / 30.0) * (ly / 30.0));
-    let studio = right * right * fall * 0.9 + down * down * 0.2 + left * left * 0.55;
-    let light_cos = dot(dir, glass.dir_radial.xy);
-    let facing = clamp(light_cos, 0.0, 1.0);
-    let away = clamp(-light_cos, 0.0, 1.0);
-    let aimed = facing * facing * 0.9 + away * away * 0.55;
-    let lean = light_mix * 0.4;
-    let rim_dir = mix(studio, aimed, lean);
-    let front = mix(right, facing, lean);
-    let back = mix(left, away, lean);
-
-    // Surrounding mirror reflection from the live scene framebuffer.
-    var rim_col = vec3<f32>(1.0);
-    // Deep inside, the mirror band is empty and the rim and Fresnel terms that scale
-    // rim_col are zero, so nothing below would change the pixel.
-    let mirror_silent = rim_line == 0.0 && fresnel == 0.0 && -dist >= mirror_depth;
-    if (mirror_enabled && (glass.mirror_params.x + glass.mirror_params.y) > 0.0 && !mirror_silent) {
-        let mirror_reach = max(glass.mirror_params.w, 1e-3);
-        let into = clamp(-dist / mirror_depth, 0.0, 1.0);
-        let look = mirror_reach * (1.0 - into);
-        let rim_at = local - dir * dist;
-        let across = vec2<f32>(-dir.y, dir.x) * mirror_reach * 0.7;
-        let mirrors = into < 1.0;
-        let inside = min(half_size.x, half_size.y);
-        let seen_w = array<f32, 3>(0.25, 0.35, 0.40);
-        var seen = vec3<f32>(0.0);
-        var under = select(surface, vec3<f32>(0.0), mirrors);
-        for (var i: i32 = 0; i < 3; i = i + 1) {
-            let ahead = look * (0.4 + 0.3 * f32(i));
-            let at = rim_at + dir * ahead;
-            seen += (
-                sample_around(at, mirror_reach, body_center_px, unit, surface, rect) * 0.4 +
-                sample_around(at + across, mirror_reach, body_center_px, unit, surface, rect) * 0.3 +
-                sample_around(at - across, mirror_reach, body_center_px, unit, surface, rect) * 0.3
-            ) * seen_w[i];
-            if (mirrors) {
-                let below = rim_at - dir * min(ahead, inside);
-                under += (
-                    sample_around(below, mirror_reach, body_center_px, unit, surface, rect) * 0.4 +
-                    sample_around(below + across, mirror_reach, body_center_px, unit, surface, rect) * 0.3 +
-                    sample_around(below - across, mirror_reach, body_center_px, unit, surface, rect) * 0.3
-                ) * seen_w[i];
-            }
-        }
-        let lies = abs(under - surface);
-        under = mix(surface, under, smoothstep(0.08, 0.24, max(max(lies.r, lies.g), lies.b)));
-
-        let seen_max = max(max(seen.r, seen.g), seen.b);
-        let bounce_tint = select(0.0, 1.0 - frost_cover, textured);
-        let bounce = mix(vec3<f32>(1.0), seen / max(seen_max, 1e-3), smoothstep(0.08, 0.5, seen_max) * bounce_tint);
-        rim_col = mix(vec3<f32>(1.0), bounce, down * 0.6);
-        rim_col = mix(rim_col, bounce * 0.6, back * 0.85);
-
-        let differs = (seen - under) * 1.8;
-        let much_raw = max(max(abs(differs.r), abs(differs.g)), abs(differs.b));
-        let hue = differs / max(much_raw, 1e-4);
-        let much = min(much_raw, 1.0);
-        let band_m = (1.0 - into) * glass.mirror_params.y * smoothstep(0.0, rim_w * 1.8, -dist);
-        let mirror = min(max(rim_line * glass.mirror_params.x, band_m), 1.0) * much;
-        glass_rgb *= vec3<f32>(1.0) - max(-hue, vec3<f32>(0.0)) * mirror * 0.65;
-        glass_rgb += max(clamp(under + hue, vec3<f32>(0.0), vec3<f32>(1.0)) - glass_rgb, vec3<f32>(0.0)) * mirror;
-    }
-
-    glass_rgb += rim_col * (rim_line * rim_dir * u_rim + fresnel * front * u_fresnel * step(0.001, u_rim));
 
     // Press glow: lifts luminance smoothly inside the pressed area.
     if (glow_at > 0.0) {
         let glass_l = max(dot(glass_rgb, LUMA), 1e-4);
-        glass_rgb *= pow(glass_l, 1.0 / (1.0 + glow_at)) / glass_l;
+        glass_rgb *= pow(glass_l, 1.0 / (1.0 + glow_at * 0.75)) / glass_l;
+        glass_rgb += vec3<f32>(min(glow_at * 0.14, 0.08) * (1.0 - body_luma * 0.45));
     }
 
-    // Pointer highlight under press.
-    if (glass.pointer_light.w > 0.0) {
-        let white = glass.pointer_light.w * max(1.0 - length(local - glass.pointer_light.xy) / max(glass.pointer_light.z, 1e-3), 0.0);
-        if (white > 0.0) {
-            glass_rgb = mix(glass_rgb, vec3<f32>(1.0), min(white, 1.0));
-        }
+    // Silky radial touch/hover highlight bloom.
+    if (pointer_light.w > 0.0) {
+        let p_dist = length(local - pointer_light.xy);
+        let p_rad = max(pointer_light.z, 1e-3);
+        let radial = smoothstep(p_rad, p_rad * 0.22, p_dist);
+        let bloom = pointer_light.w * radial * (0.65 + 0.35 * (1.0 - body_luma));
+        glass_rgb += vec3<f32>(bloom);
     }
 
-    // Warm bottom caustic.
-    glass_rgb += vec3<f32>(1.0, 0.92, 0.86) * smoothstep(0.72, 0.98, depth) * down * u_caustic;
+    // Subtle warm bottom caustic.
+    let down = clamp(dir.y, 0.0, 1.0);
+    glass_rgb += vec3<f32>(1.0, 0.94, 0.88) * smoothstep(0.72, 0.98, depth) * down * u_caustic * 0.45;
 
-    // Inner border line and optional outer hairline.
-    let line_alpha = step(1e-4, line_width) * glass.border_color.a;
+    // Inner border line and optional outer hairline: razor-thin directional glint for default 1px textured glass.
+    let border_color = b_liquid_glass[gid].border_color;
+    let line_alpha = step(1e-4, line_width) * border_color.a;
     if (line_alpha > 0.0) {
-        glass_rgb = mix(glass_rgb, glass.border_color.rgb, smoothstep(-line_width - aa, -line_width + aa, dist) * line_alpha);
-    }
-    if (has_outline) {
-        glass_rgb = mix(
-            glass_rgb,
-            glass.outline_color.rgb,
-            smoothstep(-outline_width - aa, -outline_width + aa, dist) * glass.outline_color.a,
-        );
-    }
-
-    // Bezel directional rim shine.
-    let bezel_shine = glass.bezel_params.w;
-    if (bezel_shine > 0.0) {
-        let to_light = abs(dir.x + dir.y);
-        let along = max(-dist, 0.0) / (1.22 * css_px * sqrt(max(1.0, to_light)));
-        if (along < 1.0) {
+        if (textured && line_width <= 1.05 * css_px) {
+            let dir_border_w = 0.55 * css_px;
+            let dir_border_alpha = line_alpha * (0.10 + 0.90 * clamp(dir_lobe, 0.0, 1.0));
             glass_rgb = mix(
                 glass_rgb,
-                vec3<f32>(1.0),
-                bezel_shine * safe_pow(min(1.0, to_light), 1.5) * (1.0 - safe_pow(along, 1.5)),
+                border_color.rgb,
+                smoothstep(-dir_border_w - aa, -dir_border_w + aa, dist) * dir_border_alpha,
+            );
+        } else {
+            glass_rgb = mix(
+                glass_rgb,
+                border_color.rgb,
+                smoothstep(-line_width - aa, -line_width + aa, dist) * line_alpha,
             );
         }
     }
+    if (has_outline) {
+        let outline_color = b_liquid_glass[gid].outline_color;
+        glass_rgb = mix(
+            glass_rgb,
+            outline_color.rgb,
+            smoothstep(-outline_width - aa, -outline_width + aa, dist) * outline_color.a,
+        );
+    }
 
-    return mix(outside_col, vec4<f32>(clamp(glass_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0), mask) * glass.opacity;
+    // Bezel directional rim shine (additive glint, avoids opaque white ring stacking).
+    let bezel_shine = bezel_params.w;
+    if (bezel_shine > 0.0) {
+        let to_light = abs(dir.x + dir.y);
+        let along = max(-dist, 0.0) / (0.85 * css_px * sqrt(max(1.0, to_light)));
+        if (along < 1.0) {
+            let glint = bezel_shine * 0.34 * luma_ease * safe_pow(min(1.0, to_light), 1.8) * (1.0 - safe_pow(along, 1.5));
+            glass_rgb += vec3<f32>(glint);
+        }
+    }
+
+    return mix(outside_col, vec4<f32>(clamp(glass_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0), mask) * effective_opacity;
 }

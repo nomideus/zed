@@ -1703,7 +1703,7 @@ impl Window {
             let mut cx = cx.to_async();
             move || {
                 handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
+                    .update(&mut cx, |_, window, cx| window.window_moved(cx))
                     .log_err();
             }
         }));
@@ -2488,6 +2488,27 @@ impl Window {
         self.mouse_position = self.platform_window.mouse_position();
 
         self.refresh();
+
+        self.bounds_observers
+            .clone()
+            .retain(&(), |callback| callback(self, cx));
+    }
+
+    fn window_moved(&mut self, cx: &mut App) {
+        let prev_scale = self.scale_factor;
+        let prev_size = self.viewport_size;
+        let prev_display = self.display_id;
+        self.scale_factor = self.platform_window.scale_factor();
+        self.viewport_size = self.platform_window.content_size();
+        self.display_id = self.platform_window.display().map(|display| display.id());
+        self.mouse_position = self.platform_window.mouse_position();
+
+        if self.scale_factor != prev_scale
+            || self.viewport_size != prev_size
+            || self.display_id != prev_display
+        {
+            self.refresh();
+        }
 
         self.bounds_observers
             .clone()

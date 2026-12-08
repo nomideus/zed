@@ -79,12 +79,6 @@ struct BlurVarying {
     @builtin(position) position: vec4<f32>,
 }
 
-const BLUR_W0: f32 = 0.391178;
-const BLUR_W1: f32 = 0.244714;
-const BLUR_W2: f32 = 0.059697;
-const BLUR_T1: f32 = 1.877541;
-const BLUR_T2: f32 = 3.768941;
-
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
     let x = f32((vertex_id << 1u) & 2u);
@@ -96,17 +90,18 @@ fn vs_fullscreen(@builtin(vertex_index) vertex_id: u32) -> BlurVarying {
 
 @fragment
 fn fs_glass_blur(input: BlurVarying) -> @location(0) vec4<f32> {
-    let center = input.position.xy * blur_params.xy;
-    let step_dir = blur_params.xy - vec2<f32>(1.0);
+    let center = input.position.xy * 2.0;
     let inv_size = 1.0 / vec2<f32>(textureDimensions(t_src));
     let min_c = vec2<f32>(0.5);
-    let max_c = blur_params.zw;
-    let tap0 = textureSampleLevel(t_src, s_src, clamp(center, min_c, max_c) * inv_size, 0.0) * BLUR_W0;
-    let tap1p = textureSampleLevel(t_src, s_src, clamp(center + step_dir * BLUR_T1, min_c, max_c) * inv_size, 0.0) * BLUR_W1;
-    let tap1n = textureSampleLevel(t_src, s_src, clamp(center - step_dir * BLUR_T1, min_c, max_c) * inv_size, 0.0) * BLUR_W1;
-    let tap2p = textureSampleLevel(t_src, s_src, clamp(center + step_dir * BLUR_T2, min_c, max_c) * inv_size, 0.0) * BLUR_W2;
-    let tap2n = textureSampleLevel(t_src, s_src, clamp(center - step_dir * BLUR_T2, min_c, max_c) * inv_size, 0.0) * BLUR_W2;
-    return tap0 + tap1p + tap1n + tap2p + tap2n;
+    let max_c = blur_params.xy;
+    let d = blur_params.z;
+
+    let c  = textureSampleLevel(t_src, s_src, clamp(center, min_c, max_c) * inv_size, 0.0) * 0.25;
+    let nw = textureSampleLevel(t_src, s_src, clamp(center + vec2<f32>(-d, -d), min_c, max_c) * inv_size, 0.0) * 0.1875;
+    let ne = textureSampleLevel(t_src, s_src, clamp(center + vec2<f32>( d, -d), min_c, max_c) * inv_size, 0.0) * 0.1875;
+    let sw = textureSampleLevel(t_src, s_src, clamp(center + vec2<f32>(-d,  d), min_c, max_c) * inv_size, 0.0) * 0.1875;
+    let se = textureSampleLevel(t_src, s_src, clamp(center + vec2<f32>( d,  d), min_c, max_c) * inv_size, 0.0) * 0.1875;
+    return c + nw + ne + sw + se;
 }
 "#;
 
@@ -276,9 +271,6 @@ struct GlassBackdrop {
     mip_views: Vec<wgpu::TextureView>,
     bind_group: wgpu::BindGroup,
     mip_source_bind_groups: Vec<wgpu::BindGroup>,
-    blur_scratch_texture: wgpu::Texture,
-    blur_scratch_view: wgpu::TextureView,
-    blur_scratch_bind_group: wgpu::BindGroup,
 }
 
 const GLASS_BACKDROP_GRANULARITY: u32 = 64;
@@ -1509,7 +1501,6 @@ impl WgpuRenderer {
                 glass.blur_params_buffer.destroy();
                 if let Some(backdrop) = glass.backdrop {
                     backdrop.texture.destroy();
-                    backdrop.blur_scratch_texture.destroy();
                 }
             }
 
@@ -1569,7 +1560,6 @@ impl WgpuRenderer {
             old.blur_params_buffer.destroy();
             if let Some(backdrop) = old.backdrop {
                 backdrop.texture.destroy();
-                backdrop.blur_scratch_texture.destroy();
             }
         }
 
@@ -1728,28 +1718,10 @@ impl WgpuRenderer {
             .take(mip_count.saturating_sub(1) as usize)
             .map(|view| Self::glass_texture_bind_group(resources, view))
             .collect();
-        let blur_scratch_texture = resources.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("glass_blur_scratch_texture"),
-            size: wgpu::Extent3d {
-                width: (width / 2).max(1),
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let blur_scratch_view =
-            blur_scratch_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let blur_scratch_bind_group = Self::glass_texture_bind_group(resources, &blur_scratch_view);
 
         if let Some(glass) = resources.glass_resources.as_mut() {
             if let Some(old) = glass.backdrop.take() {
                 old.texture.destroy();
-                old.blur_scratch_texture.destroy();
             }
             glass.backdrop = Some(GlassBackdrop {
                 width,
@@ -1759,9 +1731,6 @@ impl WgpuRenderer {
                 mip_views,
                 bind_group,
                 mip_source_bind_groups,
-                blur_scratch_texture,
-                blur_scratch_view,
-                blur_scratch_bind_group,
             });
         }
     }
@@ -2374,7 +2343,7 @@ impl WgpuRenderer {
                 let stride = glass.blur_params_stride as usize;
                 let needed_slots: usize = groups
                     .iter()
-                    .map(|group| (group.mip_count.clamp(1, backdrop.mip_count) - 1) as usize * 2)
+                    .map(|group| (group.mip_count.clamp(1, backdrop.mip_count) - 1) as usize)
                     .sum();
                 if needed_slots > 0 {
                     if needed_slots > glass.blur_params_capacity {
@@ -2411,22 +2380,17 @@ impl WgpuRenderer {
                         for mip in 1..used_mips {
                             let src_active_w = (active_width >> (mip - 1)).max(1);
                             let src_active_h = (active_height >> (mip - 1)).max(1);
-                            let dst_active_w = (active_width >> mip).max(1);
                             let prev_scale = (1u32 << (mip - 1)) as f32;
                             let clamp_x = (group.rect[2] / prev_scale - 0.5)
                                 .clamp(0.5, src_active_w as f32 - 0.5);
                             let clamp_y = (group.rect[3] / prev_scale - 0.5)
                                 .clamp(0.5, src_active_h as f32 - 0.5);
-                            let h_params: [f32; 4] = [2.0, 1.0, clamp_x, src_active_h as f32 - 0.5];
-                            let v_params: [f32; 4] = [1.0, 2.0, dst_active_w as f32 - 0.5, clamp_y];
+                            let params: [f32; 4] = [clamp_x, clamp_y, 1.15, 0.0];
 
-                            let h_offset = slot * stride;
-                            params_bytes[h_offset..h_offset + 16]
-                                .copy_from_slice(bytemuck::bytes_of(&h_params));
-                            let v_offset = (slot + 1) * stride;
-                            params_bytes[v_offset..v_offset + 16]
-                                .copy_from_slice(bytemuck::bytes_of(&v_params));
-                            slot += 2;
+                            let offset = slot * stride;
+                            params_bytes[offset..offset + 16]
+                                .copy_from_slice(bytemuck::bytes_of(&params));
+                            slot += 1;
                         }
                     }
                     resources
@@ -2495,56 +2459,30 @@ impl WgpuRenderer {
         }
 
         for mip in 1..used_mips as usize {
-            let src_active_h = (active_height >> (mip - 1)).max(1);
             let dst_active_w = (active_width >> mip).max(1);
             let dst_active_h = (active_height >> mip).max(1);
-            let h_offset = (*next_blur_slot as u32) * glass.blur_params_stride;
-            let v_offset = ((*next_blur_slot + 1) as u32) * glass.blur_params_stride;
-            *next_blur_slot += 2;
+            let offset = (*next_blur_slot as u32) * glass.blur_params_stride;
+            *next_blur_slot += 1;
 
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("glass_backdrop_blur_h"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &backdrop.blur_scratch_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    ..Default::default()
-                });
-                pass.set_scissor_rect(0, 0, dst_active_w, src_active_h);
-                pass.set_pipeline(&resources.pipelines.glass_blur);
-                pass.set_bind_group(0, &backdrop.mip_source_bind_groups[mip - 1], &[]);
-                pass.set_bind_group(1, &glass.blur_params_bind_group, &[h_offset]);
-                pass.draw(0..3, 0..1);
-            }
-
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("glass_backdrop_blur_v"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &backdrop.mip_views[mip],
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    ..Default::default()
-                });
-                pass.set_scissor_rect(0, 0, dst_active_w, dst_active_h);
-                pass.set_pipeline(&resources.pipelines.glass_blur);
-                pass.set_bind_group(0, &backdrop.blur_scratch_bind_group, &[]);
-                pass.set_bind_group(1, &glass.blur_params_bind_group, &[v_offset]);
-                pass.draw(0..3, 0..1);
-            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("glass_backdrop_blur"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &backdrop.mip_views[mip],
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_scissor_rect(0, 0, dst_active_w, dst_active_h);
+            pass.set_pipeline(&resources.pipelines.glass_blur);
+            pass.set_bind_group(0, &backdrop.mip_source_bind_groups[mip - 1], &[]);
+            pass.set_bind_group(1, &glass.blur_params_bind_group, &[offset]);
+            pass.draw(0..3, 0..1);
         }
     }
 
